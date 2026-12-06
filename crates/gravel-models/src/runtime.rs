@@ -3,10 +3,13 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
-use gravel_cache::{BoundedRamPool, CacheStats, ExpertKey, ExpertPrefetcher, S3FifoExpertCache, SlotDecision};
+use gravel_cache::{
+    BoundedRamPool, CacheStats, ExpertKey, ExpertPrefetcher, S3FifoExpertCache, SlotDecision,
+};
 use gravel_core::{
     apply_rope, dequantize_row, gated_deltanet_step, gelu_tanh, matvec_quantized_cpu, rmsnorm,
-    route_topk, silu, DType, GravelError, Result,
+    route_topk, silu, transcode_matrix_to_nvfp4, transcode_matrix_to_q8_0, DType, GravelError,
+    Result,
 };
 use gravel_cuda::{BlackwellRuntime, DeviceBuffer};
 use gravel_formats::{DirectFileReader, GgufFile, GgufTensorInfo, Tokenizer};
@@ -31,7 +34,7 @@ impl Default for EngineConfig {
         Self {
             context_length: 8192,
             ram_cap_bytes: 2 * 1024 * 1024 * 1024, // Strict 2 GiB default cap for 16 GB PCs!
-            vram_expert_slots: 1024,
+            vram_expert_slots: 2048,
             use_direct_io: true,
             prefer_gpu: true,
             gpu_ordinal: 0,
@@ -51,12 +54,40 @@ pub struct GenerationMetrics {
     pub direct_io_active: bool,
 }
 
+struct ResidentGpuTensor {
+    buf: DeviceBuffer,
+    dtype: DType,
+    tensor_scale: f32,
+    rows: usize,
+    cols: usize,
+}
+
+struct Nvfp4ExpertSlot {
+    dg: DeviceBuffer,
+    s_gate: f32,
+    du: DeviceBuffer,
+    s_up: f32,
+    dd: DeviceBuffer,
+    s_down: f32,
+}
+
+struct GpuScratch {
+    d_x: DeviceBuffer,
+    d_x2: DeviceBuffer,
+    d_g: DeviceBuffer,
+    d_u: DeviceBuffer,
+    d_act: DeviceBuffer,
+    d_out: DeviceBuffer,
+    x_cap: usize,
+    y_cap: usize,
+}
+
 /// Complete Gravel MoE Inference Runtime combining:
 /// - Direct-NVMe unbuffered weight streaming (bypassing OS page cache)
-/// - Loop-Aware S3-FIFO VRAM Expert Cache (3× hit boost on Inkling 2 Mini)
+/// - Persistent Blackwell GDDR7 VRAM residency for attention, shared experts, routers, dense MLP & LM head
+/// - Loop-Aware S3-FIFO VRAM Expert Cache (transcodes ANY GGML K-quant/IQ-quant expert to native Blackwell NVFP4!)
 /// - Strictly RAM-Capped Host Warm Buffer (`BoundedRamPool`)
 /// - Online Cross-Layer Speculative Expert Prefetcher
-/// - Blackwell CUDA PTX (`sm_120`) NVFP4 / Q8_0 / Q4_0 / F32 execution with automatic CPU fallback
 pub struct GravelEngine {
     pub config: ModelConfig,
     pub engine_cfg: EngineConfig,
@@ -64,13 +95,19 @@ pub struct GravelEngine {
     gguf: GgufFile,
     readers: Vec<DirectFileReader>,
     gpu: Option<Arc<BlackwellRuntime>>,
+    gpu_scratch: Option<GpuScratch>,
+    /// Persistent Blackwell VRAM resident weights (attention, shared experts, dense layers, LM head)
+    resident_gpu_tensors: HashMap<String, ResidentGpuTensor>,
     vram_expert_cache: S3FifoExpertCache,
-    vram_expert_buffers: HashMap<usize, (DeviceBuffer, DeviceBuffer, DeviceBuffer)>,
+    /// Cached routed experts stored in VRAM as two-level Blackwell NVFP4 `(gate, up, down)`
+    vram_expert_buffers: HashMap<usize, Nvfp4ExpertSlot>,
     ram_pool: BoundedRamPool,
     prefetcher: ExpertPrefetcher,
     kv_state: ModelKvState,
-    /// Small always-resident tensors (norms, routers, biases) cached in memory.
+    /// Lightweight CPU-side tensors (norms, attention sinks, tiny biases)
     resident_tensors: HashMap<String, Vec<u8>>,
+    /// Pre-decoded f32 vectors for 1D norms & attention sinks (zero per-token allocation!)
+    resident_f32: HashMap<String, Vec<f32>>,
 }
 
 impl GravelEngine {
@@ -91,38 +128,150 @@ impl GravelEngine {
             None
         };
 
-        // Estimate single-expert byte size from metadata/tensors
-        let single_expert_bytes = gguf
-            .tensors
-            .iter()
-            .find(|(k, _)| k.contains("ffn_gate_exps"))
-            .map(|(_, info)| {
-                let per_exp = info.byte_size / (config.num_experts.max(1) as u64);
-                per_exp * 3
-            })
-            .unwrap_or(1024 * 1024);
+        // Allocate reusable VRAM scratchpad once (eliminates per-token cuMemAlloc/cuMemFree!)
+        let max_in = config
+            .hidden_size
+            .max(config.num_heads * config.head_dim)
+            .max(config.dense_intermediate_size)
+            .max(config.shared_expert_intermediate_size)
+            .max(config.expert_intermediate_size);
+        let max_out = max_in.max(config.vocab_size).max(config.num_experts);
+        let gpu_scratch = if let Some(rt) = &gpu {
+            if let (Ok(d_x), Ok(d_x2), Ok(d_g), Ok(d_u), Ok(d_act), Ok(d_out)) = (
+                rt.alloc_device(max_in * 4),
+                rt.alloc_device(max_in * 4),
+                rt.alloc_device(max_in * 4),
+                rt.alloc_device(max_in * 4),
+                rt.alloc_device(max_in * 4),
+                rt.alloc_device(max_out * 4),
+            ) {
+                Some(GpuScratch {
+                    d_x,
+                    d_x2,
+                    d_g,
+                    d_u,
+                    d_act,
+                    d_out,
+                    x_cap: max_in,
+                    y_cap: max_out,
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        // Preload lightweight CPU tensors (norms, attention sinks, routers) and
+        // pin always-resident non-expert projection matrices ONCE into Blackwell GDDR7 VRAM!
+        let mut resident_tensors = HashMap::new();
+        let mut resident_f32 = HashMap::new();
+        let mut resident_gpu_tensors = HashMap::new();
+        let mut resident_vram_used: u64 = 0;
+
+        let max_resident_vram: u64 = if let Some(rt) = &gpu {
+            let (free, _) = rt.mem_info().unwrap_or((4 * 1024 * 1024 * 1024, 12 * 1024 * 1024 * 1024));
+            // Keep at least 50% of free VRAM available for the S3-FIFO routed expert cache
+            (free / 2).min(4 * 1024 * 1024 * 1024)
+        } else {
+            0
+        };
+
+        for (name, info) in &gguf.tensors {
+            let is_light = name.contains("norm")
+                || name.contains("attn_sink")
+                || info.byte_size <= 256 * 1024;
+            if is_light && !name.contains("_exps") && !name.contains("engram") {
+                if let Ok(bytes) =
+                    readers[info.shard_index].read_vec_at(info.file_offset, info.byte_size as usize)
+                {
+                    if info.dims.len() == 1 {
+                        let n = info.num_elements();
+                        let mut fvec = vec![0.0f32; n];
+                        if dequantize_row(info.dtype, &bytes, &mut fvec).is_ok() {
+                            resident_f32.insert(name.clone(), fvec);
+                        }
+                    }
+                    resident_tensors.insert(name.clone(), bytes);
+                }
+                continue;
+            }
+
+            // Pin always-resident 2D weights (attention, shared experts, dense layers, routers, LM head)
+            // directly into Blackwell VRAM as two-level scaled Q8_0 or NVFP4!
+            let is_always_resident_2d = info.dims.len() == 2
+                && !name.contains("_exps")
+                && !name.contains("engram")
+                && !name.contains("token_embd");
+            if is_always_resident_2d {
+                if let Some(rt) = &gpu {
+                    let cols = info.dims[0] as usize;
+                    let rows = info.dims[1] as usize;
+                    // Keep routers in exact F32, attention/shared-experts/LM-head in high-precision Q8_0,
+                    // and dense FFN in two-level NVFP4 to preserve routing and output logit accuracy!
+                    let target_dtype = if name.contains("ffn_gate_inp") && info.dtype == DType::F32 {
+                        DType::F32
+                    } else if name.contains("ffn_") && !name.contains("shexp") && !name.contains("gate_inp") {
+                        DType::NVFP4
+                    } else {
+                        DType::Q8_0
+                    };
+                    let est_bytes = (rows * target_dtype.bytes_for_elements(cols)) as u64;
+                    if resident_vram_used + est_bytes <= max_resident_vram {
+                        if let Ok(raw) = readers[info.shard_index]
+                            .read_vec_at(info.file_offset, info.byte_size as usize)
+                        {
+                            let packed = match target_dtype {
+                                DType::NVFP4 => transcode_matrix_to_nvfp4(info.dtype, &raw, rows, cols),
+                                DType::Q8_0 => transcode_matrix_to_q8_0(info.dtype, &raw, rows, cols),
+                                _ => Ok((raw, 1.0)),
+                            };
+                            if let Ok((gpu_bytes, tensor_scale)) = packed {
+                                if let Ok(buf) = rt.alloc_device(gpu_bytes.len()) {
+                                    if rt.upload(&buf, &gpu_bytes).is_ok() {
+                                        resident_vram_used += gpu_bytes.len() as u64;
+                                        resident_gpu_tensors.insert(
+                                            name.clone(),
+                                            ResidentGpuTensor {
+                                                buf,
+                                                dtype: target_dtype,
+                                                tensor_scale,
+                                                rows,
+                                                cols,
+                                            },
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Compute dynamic VRAM slot budget for the S3-FIFO routed expert cache
+        let single_nvfp4_expert_bytes = (config.expert_intermediate_size
+            * DType::NVFP4.bytes_for_elements(config.hidden_size)
+            * 2
+            + config.hidden_size * DType::NVFP4.bytes_for_elements(config.expert_intermediate_size))
+            as u64;
+
+        let computed_slots = if let Some(rt) = &gpu {
+            let (free, _) = rt.mem_info().unwrap_or((4 * 1024 * 1024 * 1024, 12 * 1024 * 1024 * 1024));
+            let expert_budget = free.saturating_sub(640 * 1024 * 1024); // keep 640 MiB headroom
+            ((expert_budget / single_nvfp4_expert_bytes.max(1)) as usize)
+                .clamp(16, engine_cfg.vram_expert_slots.max(8192))
+        } else {
+            engine_cfg.vram_expert_slots
+        };
 
         let vram_expert_cache = S3FifoExpertCache::new(
-            engine_cfg.vram_expert_slots,
-            single_expert_bytes.max(1),
+            computed_slots,
+            single_nvfp4_expert_bytes.max(1),
             config.pinned_loop_layers(),
         );
         let ram_pool = BoundedRamPool::new(engine_cfg.ram_cap_bytes);
         let kv_state = ModelKvState::new(&config, engine_cfg.context_length);
-
-        // Preload lightweight always-resident tensors (norms, routers, attention sinks).
-        let mut resident_tensors = HashMap::new();
-        for (name, info) in &gguf.tensors {
-            let is_light = name.contains("norm")
-                || name.contains("ffn_gate_inp")
-                || name.contains("attn_sink")
-                || info.byte_size <= 256 * 1024;
-            if is_light && !name.contains("_exps") && !name.contains("engram") {
-                if let Ok(bytes) = readers[info.shard_index].read_vec_at(info.file_offset, info.byte_size as usize) {
-                    resident_tensors.insert(name.clone(), bytes);
-                }
-            }
-        }
 
         Ok(Self {
             config,
@@ -131,12 +280,15 @@ impl GravelEngine {
             gguf,
             readers,
             gpu,
+            gpu_scratch,
+            resident_gpu_tensors,
             vram_expert_cache,
             vram_expert_buffers: HashMap::new(),
             ram_pool,
             prefetcher: ExpertPrefetcher::new(),
             kv_state,
             resident_tensors,
+            resident_f32,
         })
     }
 
@@ -171,6 +323,11 @@ impl GravelEngine {
     }
 
     fn read_tensor_f32(&self, name: &str, expected_len: usize) -> Vec<f32> {
+        if let Some(cached) = self.resident_f32.get(name) {
+            if cached.len() >= expected_len {
+                return cached[..expected_len].to_vec();
+            }
+        }
         if let Some((info, bytes)) = self.read_tensor_bytes(name) {
             let n = info.num_elements().min(expected_len);
             let mut out = vec![0.0f32; expected_len];
@@ -181,65 +338,52 @@ impl GravelEngine {
         }
     }
 
-    /// Execute a linear projection `y[rows] = W[rows, cols] * x[cols]`, automatically
-    /// dispatching to Blackwell CUDA PTX for NVFP4/Q8_0/Q4_0/F32 when GPU is active.
+    /// Execute `y[rows] = W[rows, cols] * x[cols]` — uses zero-alloc persistent Blackwell VRAM
+    /// tensor when resident, else quantized CPU fallback!
     fn matvec_tensor(&self, name: &str, x: &[f32], rows: usize, cols: usize) -> Result<Vec<f32>> {
+        if let (Some(gpu), Some(scratch), Some(res)) =
+            (&self.gpu, &self.gpu_scratch, self.resident_gpu_tensors.get(name))
+        {
+            if res.rows == rows && res.cols == cols && cols <= scratch.x_cap && rows <= scratch.y_cap {
+                gpu.upload_f32(&scratch.d_x, &x[..cols])?;
+                match res.dtype {
+                    DType::NVFP4 => {
+                        gpu.launch_nvfp4_gemv(&res.buf, &scratch.d_x, &scratch.d_out, rows as u32, cols as u32)?
+                    }
+                    DType::Q8_0 => {
+                        gpu.launch_q8_0_gemv(&res.buf, &scratch.d_x, &scratch.d_out, rows as u32, cols as u32)?
+                    }
+                    DType::Q4_0 => {
+                        gpu.launch_q4_0_gemv(&res.buf, &scratch.d_x, &scratch.d_out, rows as u32, cols as u32)?
+                    }
+                    DType::F32 => {
+                        gpu.launch_f32_gemv(&res.buf, &scratch.d_x, &scratch.d_out, rows as u32, cols as u32)?
+                    }
+                    _ => {}
+                }
+                gpu.sync_compute()?;
+                let mut out = vec![0.0f32; rows];
+                gpu.download_f32(&scratch.d_out, &mut out)?;
+                if res.tensor_scale != 1.0 {
+                    let s = res.tensor_scale;
+                    for v in &mut out {
+                        *v *= s;
+                    }
+                }
+                return Ok(out);
+            }
+        }
+
         let Some((info, bytes)) = self.read_tensor_bytes(name) else {
             return Ok(vec![0.0f32; rows]);
         };
-        self.matvec_raw(info.dtype, &bytes, x, rows, cols)
-    }
-
-    fn matvec_raw(
-        &self,
-        dtype: DType,
-        bytes: &[u8],
-        x: &[f32],
-        rows: usize,
-        cols: usize,
-    ) -> Result<Vec<f32>> {
-        if let Some(gpu) = &self.gpu {
-            let supported_on_ptx = matches!(dtype, DType::NVFP4 | DType::Q8_0 | DType::Q4_0 | DType::F32);
-            if supported_on_ptx && rows * cols >= 1024 {
-                if let Ok(out) = self.matvec_gpu_ephemeral(gpu, dtype, bytes, x, rows, cols) {
-                    return Ok(out);
-                }
-            }
-        }
         let mut y = vec![0.0f32; rows];
-        matvec_quantized_cpu(dtype, bytes, rows, cols, x, &mut y)?;
+        matvec_quantized_cpu(info.dtype, &bytes, rows, cols, x, &mut y)?;
         Ok(y)
     }
 
-    fn matvec_gpu_ephemeral(
-        &self,
-        gpu: &BlackwellRuntime,
-        dtype: DType,
-        w_bytes: &[u8],
-        x: &[f32],
-        rows: usize,
-        cols: usize,
-    ) -> Result<Vec<f32>> {
-        let d_w = gpu.alloc_device(w_bytes.len())?;
-        let d_x = gpu.alloc_device(cols * 4)?;
-        let d_y = gpu.alloc_device(rows * 4)?;
-        gpu.upload(&d_w, w_bytes)?;
-        gpu.upload_f32(&d_x, &x[..cols])?;
-        match dtype {
-            DType::NVFP4 => gpu.launch_nvfp4_gemv(&d_w, &d_x, &d_y, rows as u32, cols as u32)?,
-            DType::Q8_0 => gpu.launch_q8_0_gemv(&d_w, &d_x, &d_y, rows as u32, cols as u32)?,
-            DType::Q4_0 => gpu.launch_q4_0_gemv(&d_w, &d_x, &d_y, rows as u32, cols as u32)?,
-            DType::F32 => gpu.launch_f32_gemv(&d_w, &d_x, &d_y, rows as u32, cols as u32)?,
-            _ => unreachable!(),
-        }
-        gpu.sync_compute()?;
-        let mut out = vec![0.0f32; rows];
-        gpu.download_f32(&d_y, &mut out)?;
-        Ok(out)
-    }
-
     /// Fetch a single routed expert's `(gate, up, down)` weight slices through Gravel's 3-tier
-    /// hierarchy: Tier 0 S3-FIFO VRAM Cache -> Tier 1 Hard-Capped RAM Pool -> Tier 2 Direct-NVMe.
+    /// hierarchy and execute on Blackwell NVFP4 PTX!
     fn run_routed_expert(
         &mut self,
         layer: usize,
@@ -268,26 +412,24 @@ impl GravelEngine {
 
         let decision = self.vram_expert_cache.access(key);
 
-        // Fast GPU resident VRAM slot path!
-        if let (Some(gpu), SlotDecision::Hit { slot_id }) = (&self.gpu, decision) {
-            if let Some((dg, du, dd)) = self.vram_expert_buffers.get(&slot_id) {
-                if matches!(g_info.dtype, DType::NVFP4 | DType::Q8_0 | DType::Q4_0 | DType::F32) {
-                    return run_expert_on_blackwell(
-                        gpu,
-                        g_info.dtype,
-                        dg,
-                        du,
-                        dd,
-                        x,
-                        h,
-                        inter,
-                        self.config.activation,
-                    );
-                }
+        // Tier 0 HIT: Expert already resident in Blackwell GDDR7 VRAM as two-level NVFP4!
+        if let (Some(gpu), Some(scratch), SlotDecision::Hit { slot_id }) =
+            (&self.gpu, &self.gpu_scratch, decision)
+        {
+            if let Some(slot) = self.vram_expert_buffers.get(&slot_id) {
+                return run_nvfp4_expert_scratch(
+                    gpu,
+                    scratch,
+                    slot,
+                    x,
+                    h,
+                    inter,
+                    self.config.activation,
+                );
             }
         }
 
-        // Miss (or CPU fallback): check Tier 1 Hard-Capped RAM pool, else read via Tier 2 Direct-NVMe!
+        // Miss: check Tier 1 Hard-Capped RAM pool, else fetch from Tier 2 Direct-NVMe!
         let packed_slab = if let Some(ram_bytes) = self.ram_pool.get(key) {
             self.vram_expert_cache.stats.ram_hits += 1;
             ram_bytes.to_vec()
@@ -312,37 +454,72 @@ impl GravelEngine {
         let u_slice = &packed_slab[g_stride..g_stride + u_stride];
         let d_slice = &packed_slab[g_stride + u_stride..];
 
-        // Promote into Blackwell VRAM slot if GPU is active and dtype has native PTX kernel!
-        if let (Some(gpu), SlotDecision::Miss { slot_id, .. }) = (&self.gpu, decision) {
-            if matches!(g_info.dtype, DType::NVFP4 | DType::Q8_0 | DType::Q4_0 | DType::F32) {
-                if let (Ok(dg), Ok(du), Ok(dd)) = (
-                    gpu.alloc_device(g_slice.len()),
-                    gpu.alloc_device(u_slice.len()),
-                    gpu.alloc_device(d_slice.len()),
-                ) {
-                    if gpu.upload(&dg, g_slice).is_ok()
-                        && gpu.upload(&du, u_slice).is_ok()
-                        && gpu.upload(&dd, d_slice).is_ok()
+        // Promote into Blackwell VRAM slot transcoded into two-level native NVFP4 so ALL subsequent hits
+        // run at full Blackwell GDDR7 speed with zero FP8 micro-scale underflow and zero cuMemFree churn!
+        if let (Some(gpu), Some(scratch), SlotDecision::Miss { slot_id, .. }) =
+            (&self.gpu, &self.gpu_scratch, decision)
+        {
+            if let (Ok((g_nv, s_gate)), Ok((u_nv, s_up)), Ok((d_nv, s_down))) = (
+                transcode_matrix_to_nvfp4(g_info.dtype, g_slice, inter, h),
+                transcode_matrix_to_nvfp4(u_info.dtype, u_slice, inter, h),
+                transcode_matrix_to_nvfp4(d_info.dtype, d_slice, h, inter),
+            ) {
+                if let Some(existing) = self.vram_expert_buffers.get_mut(&slot_id) {
+                    if existing.dg.len >= g_nv.len()
+                        && existing.du.len >= u_nv.len()
+                        && existing.dd.len >= d_nv.len()
+                        && gpu.upload(&existing.dg, &g_nv).is_ok()
+                        && gpu.upload(&existing.du, &u_nv).is_ok()
+                        && gpu.upload(&existing.dd, &d_nv).is_ok()
                     {
-                        let res = run_expert_on_blackwell(
+                        existing.s_gate = s_gate;
+                        existing.s_up = s_up;
+                        existing.s_down = s_down;
+                        return run_nvfp4_expert_scratch(
                             gpu,
-                            g_info.dtype,
-                            &dg,
-                            &du,
-                            &dd,
+                            scratch,
+                            existing,
+                            x,
+                            h,
+                            inter,
+                            self.config.activation,
+                        );
+                    }
+                }
+                if let (Ok(dg), Ok(du), Ok(dd)) = (
+                    gpu.alloc_device(g_nv.len()),
+                    gpu.alloc_device(u_nv.len()),
+                    gpu.alloc_device(d_nv.len()),
+                ) {
+                    if gpu.upload(&dg, &g_nv).is_ok()
+                        && gpu.upload(&du, &u_nv).is_ok()
+                        && gpu.upload(&dd, &d_nv).is_ok()
+                    {
+                        let slot = Nvfp4ExpertSlot {
+                            dg,
+                            s_gate,
+                            du,
+                            s_up,
+                            dd,
+                            s_down,
+                        };
+                        let res = run_nvfp4_expert_scratch(
+                            gpu,
+                            scratch,
+                            &slot,
                             x,
                             h,
                             inter,
                             self.config.activation,
                         )?;
-                        self.vram_expert_buffers.insert(slot_id, (dg, du, dd));
+                        self.vram_expert_buffers.insert(slot_id, slot);
                         return Ok(res);
                     }
                 }
             }
         }
 
-        // Quantized CPU expert evaluation
+        // Quantized CPU expert evaluation fallback
         let mut gate = vec![0.0f32; inter];
         let mut up = vec![0.0f32; inter];
         matvec_quantized_cpu(g_info.dtype, g_slice, inter, h, x, &mut gate)?;
@@ -363,7 +540,7 @@ impl GravelEngine {
         let h = self.config.hidden_size;
         let pos = self.kv_state.pos;
 
-        // 1. Token embedding lookup (stream single row directly — zero full-table RAM copy!)
+        // 1. Token embedding lookup (streams 1 single row directly from Direct-NVMe)
         let mut hidden = vec![0.0f32; h];
         if let Some(embd_info) = self.gguf.tensors.get("token_embd.weight").cloned() {
             let row_bytes = embd_info.dtype.bytes_for_elements(h);
@@ -373,16 +550,13 @@ impl GravelEngine {
             dequantize_row(embd_info.dtype, &raw, &mut hidden)?;
         }
 
-        // Execute physical layers according to schedule (supports Inkling 2 Mini 3x middle loop!)
         let schedule = self.config.execution_schedule();
         let mut prev_active_experts: Vec<u16> = Vec::new();
         let mut prev_layer_id: Option<u16> = None;
-
-        // Inkling 2 Mini Attention Residuals: retain block checkpoints for depth-wise residual blend
         let mut loop_residual_anchor = hidden.clone();
 
         for (step_idx, &l) in schedule.iter().enumerate() {
-            // Optional Qwen4 Direct-NVMe Engram / PLE injection at layer 2 (reads 1 single row!)
+            // Optional Qwen4 Direct-NVMe Engram / PLE injection at layer 2
             if l == 2 && self.config.has_engram_ple {
                 if let Some(engram_info) = self
                     .gguf
@@ -428,7 +602,12 @@ impl GravelEngine {
                     let k = self.matvec_tensor(&format!("blk.{l}.attn_k.weight"), &normed, q_dim, h)?;
                     let v = self.matvec_tensor(&format!("blk.{l}.attn_v.weight"), &normed, q_dim, h)?;
                     let mut raw_out = vec![0.0f32; q_dim];
-                    if let LayerState::DeltaNet { n_heads, head_dim, state } = &mut self.kv_state.layers[l] {
+                    if let LayerState::DeltaNet {
+                        n_heads,
+                        head_dim,
+                        state,
+                    } = &mut self.kv_state.layers[l]
+                    {
                         for hd in 0..*n_heads {
                             let off = hd * *head_dim;
                             let s_off = hd * (*head_dim) * (*head_dim);
@@ -452,33 +631,77 @@ impl GravelEngine {
                     let mut k = self.matvec_tensor(&format!("blk.{l}.attn_k.weight"), &normed, kv_dim, h)?;
                     let v = self.matvec_tensor(&format!("blk.{l}.attn_v.weight"), &normed, kv_dim, h)?;
 
-                    apply_rope(
-                        &mut q,
-                        self.config.num_heads,
-                        self.config.head_dim,
-                        self.config.rotary_dim,
-                        pos,
-                        self.config.rope_theta,
-                        self.config.rope_style,
-                    );
-                    apply_rope(
-                        &mut k,
-                        self.config.num_kv_heads,
-                        self.config.head_dim,
-                        self.config.rotary_dim,
-                        pos,
-                        self.config.rope_theta,
-                        self.config.rope_style,
-                    );
+                    // Per-head QK RMSNorm (Flint 1.1, Qwen4, Gemma 4)
+                    let qn_name = format!("blk.{l}.attn_q_norm.weight");
+                    if self.gguf.tensors.contains_key(&qn_name) {
+                        let qnw = self.read_tensor_f32(&qn_name, self.config.head_dim);
+                        let mut tmp = vec![0.0f32; self.config.head_dim];
+                        for hd in 0..self.config.num_heads {
+                            let off = hd * self.config.head_dim;
+                            rmsnorm(
+                                &q[off..off + self.config.head_dim],
+                                &qnw,
+                                self.config.rms_norm_eps,
+                                self.config.norm_weight_offset,
+                                &mut tmp,
+                            );
+                            q[off..off + self.config.head_dim].copy_from_slice(&tmp);
+                        }
+                    }
+                    let kn_name = format!("blk.{l}.attn_k_norm.weight");
+                    if self.gguf.tensors.contains_key(&kn_name) {
+                        let knw = self.read_tensor_f32(&kn_name, self.config.head_dim);
+                        let mut tmp = vec![0.0f32; self.config.head_dim];
+                        for hd in 0..self.config.num_kv_heads {
+                            let off = hd * self.config.head_dim;
+                            rmsnorm(
+                                &k[off..off + self.config.head_dim],
+                                &knw,
+                                self.config.rms_norm_eps,
+                                self.config.norm_weight_offset,
+                                &mut tmp,
+                            );
+                            k[off..off + self.config.head_dim].copy_from_slice(&tmp);
+                        }
+                    }
+
+                    // Respect per-layer RoPE vs NoPE (Flint 1.1 uses NoPE on full attention layers!)
+                    if self.config.layer_use_rope.get(l).copied().unwrap_or(true) {
+                        apply_rope(
+                            &mut q,
+                            self.config.num_heads,
+                            self.config.head_dim,
+                            self.config.rotary_dim,
+                            pos,
+                            self.config.rope_theta,
+                            self.config.rope_style,
+                        );
+                        apply_rope(
+                            &mut k,
+                            self.config.num_kv_heads,
+                            self.config.head_dim,
+                            self.config.rotary_dim,
+                            pos,
+                            self.config.rope_theta,
+                            self.config.rope_style,
+                        );
+                    }
 
                     self.kv_state.layers[l].push_kv(&k, &v);
-                    let sink = if self.gguf.tensors.contains_key(&format!("blk.{l}.attn_sink.weight")) {
+                    let sink = if self.gguf.tensors.contains_key(&format!("blk.{l}.attn_sinks.weight")) {
+                        Some(self.read_tensor_f32(&format!("blk.{l}.attn_sinks.weight"), self.config.num_heads))
+                    } else if self.gguf.tensors.contains_key(&format!("blk.{l}.attn_sink.weight")) {
                         Some(self.read_tensor_f32(&format!("blk.{l}.attn_sink.weight"), self.config.num_heads))
                     } else {
                         None
                     };
                     let mut ctx = vec![0.0f32; q_dim];
-                    self.kv_state.layers[l].attend_gqa(&q, self.config.num_heads, sink.as_deref(), &mut ctx);
+                    self.kv_state.layers[l].attend_gqa(
+                        &q,
+                        self.config.num_heads,
+                        sink.as_deref(),
+                        &mut ctx,
+                    );
                     self.matvec_tensor(&format!("blk.{l}.attn_output.weight"), &ctx, h, q_dim)?
                 }
             };
@@ -497,7 +720,7 @@ impl GravelEngine {
                 &mut normed,
             );
 
-            // Dense MLP (e.g. Flint 1.1 layers 0..=1) OR Sparse MoE Routing
+            // Dense MLP (Flint 1.1 layers 0..=1) OR Sparse MoE Routing
             if self.config.dense_layers.contains(&l) {
                 let inter = self.config.dense_intermediate_size;
                 let mut gate = self.matvec_tensor(&format!("blk.{l}.ffn_gate.weight"), &normed, inter, h)?;
@@ -531,21 +754,24 @@ impl GravelEngine {
                     }
                 }
 
-                // Router logits -> Top-K selection
+                // Router logits -> Top-K selection (supports both Softmax and Flint 1.1 Sigmoid gating!)
                 let router_logits = self.matvec_tensor(
                     &format!("blk.{l}.ffn_gate_inp.weight"),
                     &normed,
                     self.config.num_experts,
                     h,
                 )?;
-                let selected = route_topk(&router_logits, self.config.top_k, true);
+                let selected = if self.config.use_sigmoid_router {
+                    route_topk_sigmoid(&router_logits, self.config.top_k)
+                } else {
+                    route_topk(&router_logits, self.config.top_k, true)
+                };
                 let active_ids: Vec<u16> = selected.iter().map(|(id, _)| *id as u16).collect();
 
                 if let Some(pl) = prev_layer_id {
                     self.prefetcher.observe(pl, &prev_active_experts, &active_ids);
                 }
 
-                // Speculative next-layer prediction telemetry
                 let preds = self.prefetcher.predict_next(l as u16, &active_ids, 2);
                 for pred_key in preds {
                     self.vram_expert_cache.stats.prefetch_issued += 1;
@@ -554,7 +780,6 @@ impl GravelEngine {
                     }
                 }
 
-                // Run active Top-K experts
                 for (exp_id, weight) in selected {
                     let exp_out = self.run_routed_expert(l, exp_id, &normed)?;
                     for i in 0..h {
@@ -570,7 +795,6 @@ impl GravelEngine {
                 prev_active_experts = active_ids;
             }
 
-            // Inkling 2 Mini Attention Residual blend at loop boundary
             if let Some((_, loop_end, _)) = self.config.looped_range {
                 if l == loop_end && step_idx + 1 < schedule.len() {
                     for i in 0..h {
@@ -581,7 +805,6 @@ impl GravelEngine {
             }
         }
 
-        // Final RMSNorm + LM Head logits
         let out_norm_w = self.read_tensor_f32("output_norm.weight", h);
         let mut final_norm = vec![0.0f32; h];
         rmsnorm(
@@ -613,7 +836,7 @@ impl GravelEngine {
         F: FnMut(&str) -> bool,
     {
         self.reset_kv();
-        let prompt_ids = self.tokenizer.encode(prompt, true);
+        let prompt_ids = self.tokenizer.encode(prompt, self.config.add_bos_token);
         if prompt_ids.is_empty() {
             return Err(GravelError::Tokenizer("empty encoded prompt".into()));
         }
@@ -666,58 +889,72 @@ impl GravelEngine {
     }
 }
 
-fn run_expert_on_blackwell(
+fn route_topk_sigmoid(router_logits: &[f32], top_k: usize) -> Vec<(usize, f32)> {
+    let mut scores: Vec<(usize, f32)> = router_logits
+        .iter()
+        .enumerate()
+        .map(|(i, &x)| (i, 1.0 / (1.0 + (-x).exp())))
+        .collect();
+    scores.sort_by(|a, b| b.1.total_cmp(&a.1));
+    scores.truncate(top_k.min(scores.len()));
+    let sum: f32 = scores.iter().map(|(_, w)| *w).sum();
+    if sum > 0.0 {
+        for (_, w) in &mut scores {
+            *w /= sum;
+        }
+    }
+    scores
+}
+
+fn run_nvfp4_expert_scratch(
     gpu: &BlackwellRuntime,
-    dtype: DType,
-    d_gate: &DeviceBuffer,
-    d_up: &DeviceBuffer,
-    d_down: &DeviceBuffer,
+    scratch: &GpuScratch,
+    slot: &Nvfp4ExpertSlot,
     x: &[f32],
     h: usize,
     inter: usize,
     activation: FfnActivation,
 ) -> Result<Vec<f32>> {
-    let d_x = gpu.alloc_device(h * 4)?;
-    let d_g = gpu.alloc_device(inter * 4)?;
-    let d_u = gpu.alloc_device(inter * 4)?;
-    let d_act = gpu.alloc_device(inter * 4)?;
-    let d_out = gpu.alloc_device(h * 4)?;
-    gpu.upload_f32(&d_x, &x[..h])?;
-
-    let launch = |w: &DeviceBuffer, inp: &DeviceBuffer, out: &DeviceBuffer, r: usize, c: usize| -> Result<()> {
-        match dtype {
-            DType::NVFP4 => gpu.launch_nvfp4_gemv(w, inp, out, r as u32, c as u32),
-            DType::Q8_0 => gpu.launch_q8_0_gemv(w, inp, out, r as u32, c as u32),
-            DType::Q4_0 => gpu.launch_q4_0_gemv(w, inp, out, r as u32, c as u32),
-            DType::F32 => gpu.launch_f32_gemv(w, inp, out, r as u32, c as u32),
-            _ => unreachable!(),
-        }
-    };
-
-    launch(d_gate, &d_x, &d_g, inter, h)?;
-    launch(d_up, &d_x, &d_u, inter, h)?;
+    // Gate projection needs exact pre-activation scale: SiLU(s_gate * (W_g_nv * x)) == SiLU(W_g_nv * (s_gate * x))
+    if slot.s_gate != 1.0 {
+        let x_gate: Vec<f32> = x[..h].iter().map(|&v| v * slot.s_gate).collect();
+        gpu.upload_f32(&scratch.d_x, &x_gate)?;
+        gpu.upload_f32(&scratch.d_x2, &x[..h])?;
+        gpu.launch_nvfp4_gemv(&slot.dg, &scratch.d_x, &scratch.d_g, inter as u32, h as u32)?;
+        gpu.launch_nvfp4_gemv(&slot.du, &scratch.d_x2, &scratch.d_u, inter as u32, h as u32)?;
+    } else {
+        gpu.upload_f32(&scratch.d_x, &x[..h])?;
+        gpu.launch_nvfp4_gemv(&slot.dg, &scratch.d_x, &scratch.d_g, inter as u32, h as u32)?;
+        gpu.launch_nvfp4_gemv(&slot.du, &scratch.d_x, &scratch.d_u, inter as u32, h as u32)?;
+    }
 
     match activation {
         FfnActivation::SwiGlu => {
-            gpu.launch_swiglu(&d_g, &d_u, &d_act, inter as u32)?;
+            gpu.launch_swiglu(&scratch.d_g, &scratch.d_u, &scratch.d_act, inter as u32)?;
         }
         FfnActivation::GeGlu => {
             gpu.sync_compute()?;
             let mut g_host = vec![0.0f32; inter];
             let mut u_host = vec![0.0f32; inter];
-            gpu.download_f32(&d_g, &mut g_host)?;
-            gpu.download_f32(&d_u, &mut u_host)?;
+            gpu.download_f32(&scratch.d_g, &mut g_host)?;
+            gpu.download_f32(&scratch.d_u, &mut u_host)?;
             for i in 0..inter {
                 g_host[i] = gelu_tanh(g_host[i]) * u_host[i];
             }
-            gpu.upload_f32(&d_act, &g_host)?;
+            gpu.upload_f32(&scratch.d_act, &g_host)?;
         }
     }
 
-    launch(d_down, &d_act, &d_out, h, inter)?;
+    gpu.launch_nvfp4_gemv(&slot.dd, &scratch.d_act, &scratch.d_out, h as u32, inter as u32)?;
     gpu.sync_compute()?;
     let mut out = vec![0.0f32; h];
-    gpu.download_f32(&d_out, &mut out)?;
+    gpu.download_f32(&scratch.d_out, &mut out)?;
+    let out_scale = slot.s_up * slot.s_down;
+    if out_scale != 1.0 {
+        for v in &mut out {
+            *v *= out_scale;
+        }
+    }
     Ok(out)
 }
 

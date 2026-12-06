@@ -727,17 +727,47 @@ async fn openai_models_handler(State(state): State<AppState>) -> Json<serde_json
     Json(serde_json::json!({ "object": "list", "data": data }))
 }
 
-fn format_chat_prompt(messages: &[ChatMessage], system: Option<&str>) -> String {
+fn format_chat_prompt(
+    messages: &[ChatMessage],
+    system: Option<&str>,
+    family: gravel_models::ModelFamily,
+) -> String {
     let mut prompt = String::new();
-    if let Some(sys) = system {
-        if !sys.trim().is_empty() {
-            prompt.push_str(&format!("<|im_start|>system\n{sys}<|im_end|>\n"));
+    match family {
+        gravel_models::ModelFamily::Flint => {
+            if let Some(sys) = system.filter(|s| !s.trim().is_empty()) {
+                prompt.push_str(&format!("<|system|>{sys}"));
+            }
+            for m in messages {
+                match m.role.as_str() {
+                    "system" => prompt.push_str(&format!("<|system|>{}", m.content)),
+                    "user" => prompt.push_str(&format!("<|user|>{}", m.content)),
+                    "assistant" => prompt.push_str(&format!("<|assistant|>{}", m.content)),
+                    _ => prompt.push_str(&format!("<|observation|>{}", m.content)),
+                }
+            }
+            prompt.push_str("<|assistant|>");
+        }
+        gravel_models::ModelFamily::Gemma4Moe => {
+            if let Some(sys) = system.filter(|s| !s.trim().is_empty()) {
+                prompt.push_str(&format!("<start_of_turn>system\n{sys}<end_of_turn>\n"));
+            }
+            for m in messages {
+                let role = if m.role == "assistant" { "model" } else { m.role.as_str() };
+                prompt.push_str(&format!("<start_of_turn>{role}\n{}<end_of_turn>\n", m.content));
+            }
+            prompt.push_str("<start_of_turn>model\n");
+        }
+        _ => {
+            if let Some(sys) = system.filter(|s| !s.trim().is_empty()) {
+                prompt.push_str(&format!("<|im_start|>system\n{sys}<|im_end|>\n"));
+            }
+            for m in messages {
+                prompt.push_str(&format!("<|im_start|>{}\n{}<|im_end|>\n", m.role, m.content));
+            }
+            prompt.push_str("<|im_start|>assistant\n");
         }
     }
-    for m in messages {
-        prompt.push_str(&format!("<|im_start|>{}\n{}<|im_end|>\n", m.role, m.content));
-    }
-    prompt.push_str("<|im_start|>assistant\n");
     prompt
 }
 
@@ -745,21 +775,24 @@ async fn openai_chat_handler(
     State(state): State<AppState>,
     Json(req): Json<ChatCompletionReq>,
 ) -> Response {
-    let has_model = state.engine.lock().await.is_some();
-    if !has_model {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({
-                "error": {
-                    "message": "No model is currently loaded. Open the HF Model Library or My Models tab to download or load any GGUF (Inkling 2 Mini, Flint 1.1, Qwen4-35B-A3B, Gemma 4 26B A4B, or any uncensored variant).",
-                    "type": "model_not_loaded"
-                }
-            })),
-        )
-            .into_response();
-    }
+    let family = {
+        let guard = state.engine.lock().await;
+        let Some(eng) = guard.as_ref() else {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(serde_json::json!({
+                    "error": {
+                        "message": "No model is currently loaded. Open the HF Model Library or My Models tab to download or load any GGUF (Inkling 2 Mini, Flint 1.1, Qwen4-35B-A3B, Gemma 4 26B A4B, or any uncensored variant).",
+                        "type": "model_not_loaded"
+                    }
+                })),
+            )
+                .into_response();
+        };
+        eng.config.family
+    };
 
-    let prompt = format_chat_prompt(&req.messages, None);
+    let prompt = format_chat_prompt(&req.messages, None, family);
     let params = SamplingParams {
         temperature: req.temperature.unwrap_or(0.7),
         top_p: req.top_p.unwrap_or(0.95),
@@ -799,28 +832,44 @@ async fn openai_chat_handler(
                 tx.send(Ok(Event::default().data(chunk.to_string()))).is_ok()
             });
 
-            if let Ok((_full, metrics)) = res {
-                let final_chunk = serde_json::json!({
-                    "id": id,
-                    "object": "chat.completion.chunk",
-                    "created": now,
-                    "model": model_name,
-                    "choices": [{
-                        "index": 0,
-                        "delta": {},
-                        "finish_reason": "stop"
-                    }],
-                    "gravel_metrics": {
-                        "decode_tok_s": metrics.decode_tok_s,
-                        "vram_hit_rate": metrics.cache_stats.vram_hit_rate(),
-                        "ram_used_bytes": metrics.cache_stats.ram_used_bytes,
-                        "prompt_tokens": metrics.prompt_tokens,
-                        "completion_tokens": metrics.completion_tokens
-                    }
-                });
-                let _ = tx.send(Ok(Event::default().data(final_chunk.to_string())));
-                let _ = tx.send(Ok(Event::default().data("[DONE]")));
+            match res {
+                Ok((_full, metrics)) => {
+                    let final_chunk = serde_json::json!({
+                        "id": id,
+                        "object": "chat.completion.chunk",
+                        "created": now,
+                        "model": model_name,
+                        "choices": [{
+                            "index": 0,
+                            "delta": {},
+                            "finish_reason": "stop"
+                        }],
+                        "gravel_metrics": {
+                            "decode_tok_s": metrics.decode_tok_s,
+                            "vram_hit_rate": metrics.cache_stats.vram_hit_rate(),
+                            "ram_used_bytes": metrics.cache_stats.ram_used_bytes,
+                            "prompt_tokens": metrics.prompt_tokens,
+                            "completion_tokens": metrics.completion_tokens
+                        }
+                    });
+                    let _ = tx.send(Ok(Event::default().data(final_chunk.to_string())));
+                }
+                Err(e) => {
+                    let err_chunk = serde_json::json!({
+                        "id": id,
+                        "object": "chat.completion.chunk",
+                        "created": now,
+                        "model": model_name,
+                        "choices": [{
+                            "index": 0,
+                            "delta": { "content": format!("\n⚠️ Inference error: {e}") },
+                            "finish_reason": "error"
+                        }]
+                    });
+                    let _ = tx.send(Ok(Event::default().data(err_chunk.to_string())));
+                }
             }
+            let _ = tx.send(Ok(Event::default().data("[DONE]")));
         });
 
         return Sse::new(UnboundedReceiverStream::new(rx))
@@ -891,7 +940,7 @@ async fn anthropic_messages_handler(
             .into_response();
     };
 
-    let prompt = format_chat_prompt(&req.messages, req.system.as_deref());
+    let prompt = format_chat_prompt(&req.messages, req.system.as_deref(), eng.config.family);
     let params = SamplingParams {
         temperature: req.temperature.unwrap_or(0.7),
         max_tokens: req.max_tokens.unwrap_or(512),

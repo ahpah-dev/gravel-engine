@@ -62,7 +62,10 @@ pub struct ModelConfig {
     pub has_engram_ple: bool,
     pub has_mtp_head: bool,
     pub is_uncensored_variant: bool,
+    pub use_sigmoid_router: bool,
+    pub add_bos_token: bool,
     pub layer_attention: Vec<AttentionKind>,
+    pub layer_use_rope: Vec<bool>,
 }
 
 impl ModelConfig {
@@ -108,14 +111,23 @@ impl ModelConfig {
                     .unwrap_or("unknown-moe")
                     .to_string()
             });
-        let lower_name = name.to_lowercase();
-        let is_uncensored = lower_name.contains("uncensored")
-            || lower_name.contains("abliterated")
-            || lower_name.contains("obliterated")
-            || lower_name.contains("heretic")
-            || lower_name.contains("dolphin")
-            || lower_name.contains("josiefied")
-            || lower_name.contains("unfiltered");
+        let file_stem_lower = gguf.shards[0]
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_lowercase();
+        let imatrix_lower = gguf
+            .meta_str("quantize.imatrix.file")
+            .unwrap_or("")
+            .to_lowercase();
+        let combined_ident = format!("{} {} {}", name.to_lowercase(), file_stem_lower, imatrix_lower);
+        let is_uncensored = combined_ident.contains("uncensored")
+            || combined_ident.contains("abliterated")
+            || combined_ident.contains("obliterated")
+            || combined_ident.contains("heretic")
+            || combined_ident.contains("dolphin")
+            || combined_ident.contains("josiefied")
+            || combined_ident.contains("unfiltered");
 
         let family = if arch.contains("inkling") {
             ModelFamily::Inkling2Loop
@@ -200,13 +212,63 @@ impl ModelConfig {
             None
         };
 
-        let dense_layers = if family == ModelFamily::Flint && num_physical_layers >= 4 {
-            vec![0, 1]
-        } else {
-            Vec::new()
-        };
+        let leading_dense = gguf
+            .arch_u64("leading_dense_block_count")
+            .unwrap_or(if family == ModelFamily::Flint && num_physical_layers >= 4 {
+                2
+            } else {
+                0
+            }) as usize;
+        let dense_layers: Vec<usize> = (0..leading_dense.min(num_physical_layers)).collect();
 
-        let layer_attention = build_layer_attention(family, num_physical_layers);
+        let sliding_window_size = gguf
+            .arch_u64("attention.sliding_window")
+            .unwrap_or(if family == ModelFamily::Gemma4Moe { 1024 } else { 513 })
+            as usize;
+
+        let arch_prefix = gguf.architecture().unwrap_or("");
+        let sliding_pattern: Option<Vec<bool>> = gguf
+            .metadata
+            .get(&format!("{arch_prefix}.attention.sliding_window_pattern"))
+            .and_then(|v| match v {
+                gravel_formats::GgufValue::Array(items) => {
+                    Some(items.iter().map(|i| i.as_bool().unwrap_or(false)).collect())
+                }
+                _ => None,
+            });
+        let rope_pattern: Option<Vec<bool>> = gguf
+            .metadata
+            .get(&format!("{arch_prefix}.attention.rope_pattern"))
+            .and_then(|v| match v {
+                gravel_formats::GgufValue::Array(items) => {
+                    Some(items.iter().map(|i| i.as_bool().unwrap_or(true)).collect())
+                }
+                _ => None,
+            });
+
+        let layer_attention = if let Some(pat) = sliding_pattern {
+            (0..num_physical_layers)
+                .map(|l| {
+                    if pat.get(l).copied().unwrap_or(false) {
+                        AttentionKind::SlidingWindow {
+                            window: sliding_window_size,
+                            has_sinks: family == ModelFamily::Flint,
+                        }
+                    } else {
+                        AttentionKind::FullGqa
+                    }
+                })
+                .collect()
+        } else {
+            build_layer_attention(family, num_physical_layers)
+        };
+        let layer_use_rope = rope_pattern.unwrap_or_else(|| vec![true; num_physical_layers]);
+        let use_sigmoid_router = gguf.arch_u64("expert_gating_func").unwrap_or(1) == 2;
+        let add_bos_token = gguf
+            .metadata
+            .get("tokenizer.ggml.add_bos_token")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
         let has_engram_ple = gguf.tensors.keys().any(|k| k.contains("engram") || k.contains("ple"));
         let has_mtp_head = gguf.tensors.keys().any(|k| k.contains("mtp."));
 
@@ -246,7 +308,10 @@ impl ModelConfig {
             has_engram_ple,
             has_mtp_head,
             is_uncensored_variant: is_uncensored,
+            use_sigmoid_router,
+            add_bos_token,
             layer_attention,
+            layer_use_rope,
         }
     }
 }

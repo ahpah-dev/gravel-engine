@@ -4,3 +4,7 @@ Copyright 2026 Gravel Engine Contributors
 This product includes software developed for the Gravel Engine project,
 an open-source Blackwell-optimized, low-RAM Mixture-of-Experts (MoE)
 inference engine licensed under the Apache License, Version 2.0.
+
+Quantization E8 lattice and non-linear lookup tables in
+`crates/gravel-core/src/iq_tables.rs` follow the standard GGML GGUF
+specification (Copyright (c) The ggml authors, MIT License).

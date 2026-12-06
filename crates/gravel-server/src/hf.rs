@@ -558,11 +558,12 @@ pub fn extract_quant_tag(filename: &str) -> String {
     }
     for tag in [
         "NVFP4", "MXFP8", "UD-Q8_K_XL", "UD-Q6_K_XL", "UD-Q5_K_XL", "UD-Q4_K_XL",
-        "UD-Q3_K_XL", "UD-Q2_K_XL", "UD-IQ4_XS", "UD-IQ3_XXS", "UD-IQ3_S", "UD-IQ2_XXS",
-        "UD-IQ2_M", "UD-IQ1_M", "UD-IQ1_S", "Q4_K_M", "Q4_K_S", "Q4_K_L", "Q5_K_M",
-        "Q5_K_S", "Q6_K", "Q8_0", "Q4_0", "IQ4_XS", "IQ4_NL", "IQ3_S", "IQ3_XS",
-        "IQ3_XXS", "IQ2_XS", "IQ2_XXS", "IQ1_M", "IQ1_S", "SQ-10", "SQ-15", "SQ-20",
-        "FP8", "BF16", "F16",
+        "UD-Q3_K_XL", "UD-Q2_K_XL", "Q2_K_XL", "Q3_K_XL", "Q4_K_XL", "Q5_K_XL", "Q6_K_XL",
+        "UD-IQ4_XS", "UD-IQ3_XXS", "UD-IQ3_S", "UD-IQ2_XXS",
+        "UD-IQ2_M", "UD-IQ1_M", "UD-IQ1_S", "Q2_K", "Q3_K_M", "Q3_K_S", "Q3_K_L",
+        "Q4_K_M", "Q4_K_S", "Q4_K_L", "Q5_K_M", "Q5_K_S", "Q6_K", "Q8_0", "Q4_0",
+        "IQ4_XS", "IQ4_NL", "IQ3_S", "IQ3_XS", "IQ3_XXS", "IQ2_XS", "IQ2_XXS",
+        "IQ1_M", "IQ1_S", "SQ-10", "SQ-15", "SQ-20", "FP8", "BF16", "F16",
     ] {
         if upper.contains(tag) {
             return tag.to_string();

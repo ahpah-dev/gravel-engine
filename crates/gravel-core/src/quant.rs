@@ -3,6 +3,10 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{GravelError, Result};
+use crate::iq_tables::{
+    IQ1S_DELTA, IQ1S_GRID, IQ2S_GRID, IQ2XS_GRID, IQ2XXS_GRID, IQ3S_GRID, IQ3XXS_GRID,
+    KMASK_IQ2XS, KSIGNS_IQ2XS, KVALUES_IQ4NL,
+};
 
 /// Supported weight and KV-cache quantization formats, with first-class
 /// NVIDIA Blackwell (`sm_120`) NVFP4 & MXFP8 micro-scaling formats alongside
@@ -26,16 +30,42 @@ pub enum DType {
     MXFP8,
     /// GGUF Q4_0: 32 elements -> 2B f16 scale + 16B nibbles = 18 bytes
     Q4_0,
+    /// GGUF Q4_1: 32 elements -> 2B f16 d + 2B f16 m + 16B nibbles = 20 bytes
+    Q4_1,
+    /// GGUF Q5_0: 32 elements -> 2B f16 d + 4B qh + 16B qs = 22 bytes
+    Q5_0,
+    /// GGUF Q5_1: 32 elements -> 2B f16 d + 2B f16 m + 4B qh + 16B qs = 24 bytes
+    Q5_1,
     /// GGUF Q8_0: 32 elements -> 2B f16 scale + 32B i8 = 34 bytes
     Q8_0,
+    /// GGUF Q2_K: 256 elements -> 84 bytes
+    Q2_K,
+    /// GGUF Q3_K: 256 elements -> 110 bytes
+    Q3_K,
     /// GGUF Q4_K: 256 elements -> 144 bytes (4.5 bpw)
     Q4_K,
+    /// GGUF Q5_K: 256 elements -> 176 bytes (5.5 bpw)
+    Q5_K,
     /// GGUF Q6_K: 256 elements -> 210 bytes (6.5625 bpw)
     Q6_K,
-    /// GGUF IQ3_XS / IQ3_S placeholder metadata support (for planner/inspection)
-    IQ3S,
-    /// GGUF IQ2_XS placeholder metadata support (for planner/inspection)
+    /// GGUF IQ2_XXS: 256 elements -> 66 bytes (2.0625 bpw)
+    IQ2XXS,
+    /// GGUF IQ2_XS: 256 elements -> 74 bytes (2.3125 bpw)
     IQ2XS,
+    /// GGUF IQ2_S: 256 elements -> 82 bytes (2.5625 bpw)
+    IQ2S,
+    /// GGUF IQ3_XXS: 256 elements -> 98 bytes (3.0625 bpw)
+    IQ3XXS,
+    /// GGUF IQ3_S: 256 elements -> 110 bytes (3.4375 bpw)
+    IQ3S,
+    /// GGUF IQ1_S: 256 elements -> 50 bytes (1.5625 bpw)
+    IQ1S,
+    /// GGUF IQ1_M: 256 elements -> 56 bytes (1.75 bpw)
+    IQ1M,
+    /// GGUF IQ4_NL: 32 elements -> 18 bytes (4.5 bpw)
+    IQ4NL,
+    /// GGUF IQ4_XS: 256 elements -> 136 bytes (4.25 bpw)
+    IQ4XS,
 }
 
 impl DType {
@@ -43,8 +73,26 @@ impl DType {
         match self {
             DType::F32 | DType::F16 | DType::BF16 | DType::FP8E4M3 => 1,
             DType::NVFP4 => 16,
-            DType::MXFP8 | DType::Q4_0 | DType::Q8_0 => 32,
-            DType::Q4_K | DType::Q6_K | DType::IQ3S | DType::IQ2XS => 256,
+            DType::MXFP8
+            | DType::Q4_0
+            | DType::Q4_1
+            | DType::Q5_0
+            | DType::Q5_1
+            | DType::Q8_0
+            | DType::IQ4NL => 32,
+            DType::Q2_K
+            | DType::Q3_K
+            | DType::Q4_K
+            | DType::Q5_K
+            | DType::Q6_K
+            | DType::IQ2XXS
+            | DType::IQ2XS
+            | DType::IQ2S
+            | DType::IQ3XXS
+            | DType::IQ3S
+            | DType::IQ1S
+            | DType::IQ1M
+            | DType::IQ4XS => 256,
         }
     }
 
@@ -53,14 +101,27 @@ impl DType {
             DType::F32 => 4,
             DType::F16 | DType::BF16 => 2,
             DType::FP8E4M3 => 1,
-            DType::NVFP4 => 9,  // 1B E4M3 micro-scale + 8B (16 x 4-bit E2M1)
-            DType::MXFP8 => 33, // 1B E8M0 scale + 32B E4M3
+            DType::NVFP4 => 9,   // 1B E4M3 micro-scale + 8B (16 x 4-bit E2M1)
+            DType::MXFP8 => 33,  // 1B E8M0 scale + 32B E4M3
             DType::Q4_0 => 18,
+            DType::Q4_1 => 20,
+            DType::Q5_0 => 22,
+            DType::Q5_1 => 24,
             DType::Q8_0 => 34,
+            DType::Q2_K => 84,
+            DType::Q3_K => 110,
             DType::Q4_K => 144,
+            DType::Q5_K => 176,
             DType::Q6_K => 210,
-            DType::IQ3S => 110,
+            DType::IQ2XXS => 66,
             DType::IQ2XS => 74,
+            DType::IQ2S => 82,
+            DType::IQ3XXS => 98,
+            DType::IQ3S => 110,
+            DType::IQ1S => 50,
+            DType::IQ1M => 56,
+            DType::IQ4NL => 18,
+            DType::IQ4XS => 136,
         }
     }
 
@@ -83,12 +144,26 @@ impl DType {
             0 => Ok(DType::F32),
             1 => Ok(DType::F16),
             2 => Ok(DType::Q4_0),
+            3 => Ok(DType::Q4_1),
+            6 => Ok(DType::Q5_0),
+            7 => Ok(DType::Q5_1),
             8 => Ok(DType::Q8_0),
+            10 => Ok(DType::Q2_K),
+            11 => Ok(DType::Q3_K),
             12 => Ok(DType::Q4_K),
+            13 => Ok(DType::Q5_K),
             14 => Ok(DType::Q6_K),
+            16 => Ok(DType::IQ2XXS),
             17 => Ok(DType::IQ2XS),
+            18 => Ok(DType::IQ3XXS),
+            19 => Ok(DType::IQ1S),
+            20 => Ok(DType::IQ4NL),
             21 => Ok(DType::IQ3S),
+            22 => Ok(DType::IQ2S),
+            23 => Ok(DType::IQ4XS),
+            29 => Ok(DType::IQ1M),
             30 => Ok(DType::BF16),
+            38 => Ok(DType::FP8E4M3),
             39 | 40 => Ok(DType::MXFP8),
             41 => Ok(DType::NVFP4),
             other => Err(GravelError::UnsupportedQuant(format!("ggml_type={other}"))),
@@ -208,8 +283,14 @@ fn quantize_e2m1_scalar(v: f32) -> u8 {
 }
 
 /// Quantize an f32 slice into Blackwell NVFP4 format (16-element blocks, 9 bytes/block:
-/// `[scale_e4m3: u8, packed_e2m1: [u8; 8]]`).
-pub fn quantize_nvfp4(src: &[f32]) -> Vec<u8> {
+/// `[scale_e4m3: u8, packed_e2m1: [u8; 8]]`) with an explicit per-tensor FP32 global scale
+/// (NVIDIA Blackwell two-level NVFP4 micro-scaling, preventing FP8 E4M3 underflow on small weights).
+pub fn quantize_nvfp4_scaled(src: &[f32], tensor_scale: f32) -> Vec<u8> {
+    let inv_tensor = if tensor_scale > 0.0 && tensor_scale.is_finite() {
+        1.0 / tensor_scale
+    } else {
+        1.0
+    };
     let blocks = src.len().div_ceil(16);
     let mut out = vec![0u8; blocks * 9];
     for b in 0..blocks {
@@ -217,13 +298,13 @@ pub fn quantize_nvfp4(src: &[f32]) -> Vec<u8> {
         let end = (start + 16).min(src.len());
         let mut amax = 0.0f32;
         for &v in &src[start..end] {
-            amax = amax.max(v.abs());
+            amax = amax.max((v * inv_tensor).abs());
         }
         // Max representable E2M1 magnitude is 6.0
         let raw_scale = if amax > 0.0 { amax / 6.0 } else { 0.0 };
         let scale_fp8 = f32_to_fp8_e4m3(raw_scale);
         let scale = fp8_e4m3_to_f32(scale_fp8);
-        let inv_scale = if scale > 0.0 { 1.0 / scale } else { 0.0 };
+        let inv_scale = if scale > 0.0 { inv_tensor / scale } else { 0.0 };
 
         let dst = &mut out[b * 9..(b + 1) * 9];
         dst[0] = scale_fp8;
@@ -236,6 +317,11 @@ pub fn quantize_nvfp4(src: &[f32]) -> Vec<u8> {
         }
     }
     out
+}
+
+/// Quantize an f32 slice into Blackwell NVFP4 format (unit tensor scale = 1.0).
+pub fn quantize_nvfp4(src: &[f32]) -> Vec<u8> {
+    quantize_nvfp4_scaled(src, 1.0)
 }
 
 /// Dequantize Blackwell NVFP4 bytes into `dst`.
@@ -351,8 +437,14 @@ pub fn dequantize_q4_0(src: &[u8], dst: &mut [f32]) {
     }
 }
 
-/// Quantize an f32 slice into GGUF Q8_0 format (32-element blocks, 34 bytes/block).
-pub fn quantize_q8_0(src: &[f32]) -> Vec<u8> {
+/// Quantize an f32 slice into GGUF Q8_0 format (32-element blocks, 34 bytes/block)
+/// with an optional global FP32 tensor scale so tiny weights stay in normal FP16 range.
+pub fn quantize_q8_0_scaled(src: &[f32], tensor_scale: f32) -> Vec<u8> {
+    let inv_tensor = if tensor_scale > 0.0 && tensor_scale.is_finite() {
+        1.0 / tensor_scale
+    } else {
+        1.0
+    };
     let blocks = src.len().div_ceil(32);
     let mut out = vec![0u8; blocks * 34];
     for b in 0..blocks {
@@ -360,10 +452,10 @@ pub fn quantize_q8_0(src: &[f32]) -> Vec<u8> {
         let end = (start + 32).min(src.len());
         let mut amax = 0.0f32;
         for &v in &src[start..end] {
-            amax = amax.max(v.abs());
+            amax = amax.max((v * inv_tensor).abs());
         }
         let d = amax / 127.0;
-        let id = if d != 0.0 { 1.0 / d } else { 0.0 };
+        let id = if d != 0.0 { inv_tensor / d } else { 0.0 };
         let dst = &mut out[b * 34..(b + 1) * 34];
         let d_bits = f16::from_f32(d).to_le_bytes();
         dst[0] = d_bits[0];
@@ -374,6 +466,11 @@ pub fn quantize_q8_0(src: &[f32]) -> Vec<u8> {
         }
     }
     out
+}
+
+/// Quantize an f32 slice into GGUF Q8_0 format (unit tensor scale = 1.0).
+pub fn quantize_q8_0(src: &[f32]) -> Vec<u8> {
+    quantize_q8_0_scaled(src, 1.0)
 }
 
 /// Dequantize GGUF Q8_0 into f32.
@@ -475,6 +572,529 @@ pub fn dequantize_q6_k(src: &[u8], dst: &mut [f32]) {
     }
 }
 
+/// Dequantize GGUF Q4_1 (32 elems / 20 bytes).
+pub fn dequantize_q4_1(src: &[u8], dst: &mut [f32]) {
+    let blocks = dst.len().div_ceil(32);
+    for b in 0..blocks {
+        let blk = &src[b * 20..(b + 1) * 20];
+        let d = f16::from_le_bytes([blk[0], blk[1]]).to_f32();
+        let m = f16::from_le_bytes([blk[2], blk[3]]).to_f32();
+        let base = b * 32;
+        for j in 0..16 {
+            let byte = blk[4 + j];
+            if base + j < dst.len() {
+                dst[base + j] = (byte & 0x0F) as f32 * d + m;
+            }
+            if base + j + 16 < dst.len() {
+                dst[base + j + 16] = (byte >> 4) as f32 * d + m;
+            }
+        }
+    }
+}
+
+/// Dequantize GGUF Q5_0 (32 elems / 22 bytes).
+pub fn dequantize_q5_0(src: &[u8], dst: &mut [f32]) {
+    let blocks = dst.len().div_ceil(32);
+    for b in 0..blocks {
+        let blk = &src[b * 22..(b + 1) * 22];
+        let d = f16::from_le_bytes([blk[0], blk[1]]).to_f32();
+        let qh = u32::from_le_bytes([blk[2], blk[3], blk[4], blk[5]]);
+        let base = b * 32;
+        for j in 0..16 {
+            let byte = blk[6 + j];
+            let xh0 = (((qh >> j) & 1) << 4) as i32;
+            let xh1 = (((qh >> (j + 16)) & 1) << 4) as i32;
+            let x0 = ((byte & 0x0F) as i32 | xh0) - 16;
+            let x1 = ((byte >> 4) as i32 | xh1) - 16;
+            if base + j < dst.len() {
+                dst[base + j] = x0 as f32 * d;
+            }
+            if base + j + 16 < dst.len() {
+                dst[base + j + 16] = x1 as f32 * d;
+            }
+        }
+    }
+}
+
+/// Dequantize GGUF Q5_1 (32 elems / 24 bytes).
+pub fn dequantize_q5_1(src: &[u8], dst: &mut [f32]) {
+    let blocks = dst.len().div_ceil(32);
+    for b in 0..blocks {
+        let blk = &src[b * 24..(b + 1) * 24];
+        let d = f16::from_le_bytes([blk[0], blk[1]]).to_f32();
+        let m = f16::from_le_bytes([blk[2], blk[3]]).to_f32();
+        let qh = u32::from_le_bytes([blk[4], blk[5], blk[6], blk[7]]);
+        let base = b * 32;
+        for j in 0..16 {
+            let byte = blk[8 + j];
+            let xh0 = (((qh >> j) & 1) << 4) as i32;
+            let xh1 = (((qh >> (j + 16)) & 1) << 4) as i32;
+            let x0 = (byte & 0x0F) as i32 | xh0;
+            let x1 = (byte >> 4) as i32 | xh1;
+            if base + j < dst.len() {
+                dst[base + j] = x0 as f32 * d + m;
+            }
+            if base + j + 16 < dst.len() {
+                dst[base + j + 16] = x1 as f32 * d + m;
+            }
+        }
+    }
+}
+
+/// Dequantize GGUF Q2_K (256 elems / 84 bytes).
+pub fn dequantize_q2_k(src: &[u8], dst: &mut [f32]) {
+    let blocks = dst.len().div_ceil(256);
+    for b in 0..blocks {
+        let blk = &src[b * 84..(b + 1) * 84];
+        let scales = &blk[0..16];
+        let qs = &blk[16..80];
+        let d = f16::from_le_bytes([blk[80], blk[81]]).to_f32();
+        let min = f16::from_le_bytes([blk[82], blk[83]]).to_f32();
+        let mut out_idx = b * 256;
+        let mut is = 0usize;
+        for chunk in 0..2 {
+            let q = &qs[chunk * 32..(chunk + 1) * 32];
+            for j in 0..4 {
+                let shift = j * 2;
+                let sc1 = scales[is];
+                is += 1;
+                let dl1 = d * (sc1 & 0x0F) as f32;
+                let ml1 = min * (sc1 >> 4) as f32;
+                for l in 0..16 {
+                    if out_idx < dst.len() {
+                        dst[out_idx] = dl1 * (((q[l] >> shift) & 3) as f32) - ml1;
+                    }
+                    out_idx += 1;
+                }
+                let sc2 = scales[is];
+                is += 1;
+                let dl2 = d * (sc2 & 0x0F) as f32;
+                let ml2 = min * (sc2 >> 4) as f32;
+                for l in 0..16 {
+                    if out_idx < dst.len() {
+                        dst[out_idx] = dl2 * (((q[l + 16] >> shift) & 3) as f32) - ml2;
+                    }
+                    out_idx += 1;
+                }
+            }
+        }
+    }
+}
+
+/// Dequantize GGUF Q3_K (256 elems / 110 bytes).
+pub fn dequantize_q3_k(src: &[u8], dst: &mut [f32]) {
+    let blocks = dst.len().div_ceil(256);
+    const KMASK1: u32 = 0x0303_0303;
+    const KMASK2: u32 = 0x0f0f_0f0f;
+    for b in 0..blocks {
+        let blk = &src[b * 110..(b + 1) * 110];
+        let hm = &blk[0..32];
+        let qs = &blk[32..96];
+        let sc_raw = &blk[96..108];
+        let d_all = f16::from_le_bytes([blk[108], blk[109]]).to_f32();
+
+        let a0 = u32::from_le_bytes([sc_raw[0], sc_raw[1], sc_raw[2], sc_raw[3]]);
+        let a1 = u32::from_le_bytes([sc_raw[4], sc_raw[5], sc_raw[6], sc_raw[7]]);
+        let tmp = u32::from_le_bytes([sc_raw[8], sc_raw[9], sc_raw[10], sc_raw[11]]);
+        let aux = [
+            (a0 & KMASK2) | ((tmp & KMASK1) << 4),
+            (a1 & KMASK2) | (((tmp >> 2) & KMASK1) << 4),
+            ((a0 >> 4) & KMASK2) | (((tmp >> 4) & KMASK1) << 4),
+            ((a1 >> 4) & KMASK2) | (((tmp >> 6) & KMASK1) << 4),
+        ];
+        let mut scales = [0i8; 16];
+        for k in 0..4 {
+            let bytes = aux[k].to_le_bytes();
+            for j in 0..4 {
+                scales[k * 4 + j] = bytes[j] as i8;
+            }
+        }
+
+        let mut out_idx = b * 256;
+        let mut is = 0usize;
+        let mut m = 1u8;
+        for chunk in 0..2 {
+            let q = &qs[chunk * 32..(chunk + 1) * 32];
+            for j in 0..4 {
+                let shift = j * 2;
+                let dl1 = d_all * (scales[is] as i32 - 32) as f32;
+                is += 1;
+                for l in 0..16 {
+                    let qv = ((q[l] >> shift) & 3) as i32 - if (hm[l] & m) != 0 { 0 } else { 4 };
+                    if out_idx < dst.len() {
+                        dst[out_idx] = dl1 * qv as f32;
+                    }
+                    out_idx += 1;
+                }
+                let dl2 = d_all * (scales[is] as i32 - 32) as f32;
+                is += 1;
+                for l in 0..16 {
+                    let qv = ((q[l + 16] >> shift) & 3) as i32
+                        - if (hm[l + 16] & m) != 0 { 0 } else { 4 };
+                    if out_idx < dst.len() {
+                        dst[out_idx] = dl2 * qv as f32;
+                    }
+                    out_idx += 1;
+                }
+                m = m.wrapping_shl(1);
+            }
+        }
+    }
+}
+
+/// Dequantize GGUF Q5_K (256 elems / 176 bytes).
+pub fn dequantize_q5_k(src: &[u8], dst: &mut [f32]) {
+    let blocks = dst.len().div_ceil(256);
+    for b in 0..blocks {
+        let blk = &src[b * 176..(b + 1) * 176];
+        let d = f16::from_le_bytes([blk[0], blk[1]]).to_f32();
+        let dmin = f16::from_le_bytes([blk[2], blk[3]]).to_f32();
+        let scales = &blk[4..16];
+        let qh = &blk[16..48];
+        let qs = &blk[48..176];
+        let mut out_idx = b * 256;
+        let mut is = 0usize;
+        let mut u1 = 1u8;
+        let mut u2 = 2u8;
+        for chunk in 0..4 {
+            let (sc1, m1) = get_scale_min_k4(is, scales);
+            let (sc2, m2) = get_scale_min_k4(is + 1, scales);
+            let d1 = d * sc1 as f32;
+            let min1 = dmin * m1 as f32;
+            let d2 = d * sc2 as f32;
+            let min2 = dmin * m2 as f32;
+            let ql = &qs[chunk * 32..(chunk + 1) * 32];
+            for l in 0..32 {
+                let qv = (ql[l] & 0x0F) + if (qh[l] & u1) != 0 { 16 } else { 0 };
+                if out_idx < dst.len() {
+                    dst[out_idx] = d1 * qv as f32 - min1;
+                }
+                out_idx += 1;
+            }
+            for l in 0..32 {
+                let qv = (ql[l] >> 4) + if (qh[l] & u2) != 0 { 16 } else { 0 };
+                if out_idx < dst.len() {
+                    dst[out_idx] = d2 * qv as f32 - min2;
+                }
+                out_idx += 1;
+            }
+            is += 2;
+            u1 = u1.wrapping_shl(2);
+            u2 = u2.wrapping_shl(2);
+        }
+    }
+}
+
+/// Dequantize GGUF IQ2_XXS (256 elems / 66 bytes).
+pub fn dequantize_iq2_xxs(src: &[u8], dst: &mut [f32]) {
+    let blocks = dst.len().div_ceil(256);
+    for b in 0..blocks {
+        let blk = &src[b * 66..(b + 1) * 66];
+        let d = f16::from_le_bytes([blk[0], blk[1]]).to_f32();
+        let qs = &blk[2..66];
+        let mut out_idx = b * 256;
+        for ib32 in 0..8 {
+            let off = ib32 * 8;
+            let aux8 = &qs[off..off + 4];
+            let aux32_1 = u32::from_le_bytes([qs[off + 4], qs[off + 5], qs[off + 6], qs[off + 7]]);
+            let db = d * (0.5 + (aux32_1 >> 28) as f32) * 0.25;
+            for l in 0..4 {
+                let grid = IQ2XXS_GRID[aux8[l] as usize].to_le_bytes();
+                let signs = KSIGNS_IQ2XS[((aux32_1 >> (7 * l)) & 127) as usize];
+                for j in 0..8 {
+                    if out_idx < dst.len() {
+                        let s = if (signs & KMASK_IQ2XS[j]) != 0 { -1.0 } else { 1.0 };
+                        dst[out_idx] = db * grid[j] as f32 * s;
+                    }
+                    out_idx += 1;
+                }
+            }
+        }
+    }
+}
+
+/// Dequantize GGUF IQ2_XS (256 elems / 74 bytes).
+pub fn dequantize_iq2_xs(src: &[u8], dst: &mut [f32]) {
+    let blocks = dst.len().div_ceil(256);
+    for b in 0..blocks {
+        let blk = &src[b * 74..(b + 1) * 74];
+        let d = f16::from_le_bytes([blk[0], blk[1]]).to_f32();
+        let qs = &blk[2..66];
+        let scales = &blk[66..74];
+        let mut out_idx = b * 256;
+        for ib32 in 0..8 {
+            let db = [
+                d * (0.5 + (scales[ib32] & 0x0F) as f32) * 0.25,
+                d * (0.5 + (scales[ib32] >> 4) as f32) * 0.25,
+            ];
+            for l in 0..4 {
+                let qoff = (4 * ib32 + l) * 2;
+                let q16 = u16::from_le_bytes([qs[qoff], qs[qoff + 1]]);
+                let grid = IQ2XS_GRID[(q16 & 511) as usize].to_le_bytes();
+                let signs = KSIGNS_IQ2XS[(q16 >> 9) as usize];
+                let dl = db[l / 2];
+                for j in 0..8 {
+                    if out_idx < dst.len() {
+                        let s = if (signs & KMASK_IQ2XS[j]) != 0 { -1.0 } else { 1.0 };
+                        dst[out_idx] = dl * grid[j] as f32 * s;
+                    }
+                    out_idx += 1;
+                }
+            }
+        }
+    }
+}
+
+/// Dequantize GGUF IQ2_S (256 elems / 82 bytes).
+pub fn dequantize_iq2_s(src: &[u8], dst: &mut [f32]) {
+    let blocks = dst.len().div_ceil(256);
+    for b in 0..blocks {
+        let blk = &src[b * 82..(b + 1) * 82];
+        let d = f16::from_le_bytes([blk[0], blk[1]]).to_f32();
+        let qs_all = &blk[2..34];
+        let signs_all = &blk[34..66];
+        let qh = &blk[66..74];
+        let scales = &blk[74..82];
+        let mut out_idx = b * 256;
+        for ib32 in 0..8 {
+            let db = [
+                d * (0.5 + (scales[ib32] & 0x0F) as f32) * 0.25,
+                d * (0.5 + (scales[ib32] >> 4) as f32) * 0.25,
+            ];
+            let qs = &qs_all[ib32 * 4..ib32 * 4 + 4];
+            let signs = &signs_all[ib32 * 4..ib32 * 4 + 4];
+            for l in 0..4 {
+                let dl = db[l / 2];
+                let idx = (qs[l] as usize) | (((qh[ib32] as usize) << (8 - 2 * l)) & 0x300);
+                let grid = IQ2S_GRID[idx].to_le_bytes();
+                for j in 0..8 {
+                    if out_idx < dst.len() {
+                        let s = if (signs[l] & KMASK_IQ2XS[j]) != 0 { -1.0 } else { 1.0 };
+                        dst[out_idx] = dl * grid[j] as f32 * s;
+                    }
+                    out_idx += 1;
+                }
+            }
+        }
+    }
+}
+
+/// Dequantize GGUF IQ3_XXS (256 elems / 98 bytes).
+pub fn dequantize_iq3_xxs(src: &[u8], dst: &mut [f32]) {
+    let blocks = dst.len().div_ceil(256);
+    for b in 0..blocks {
+        let blk = &src[b * 98..(b + 1) * 98];
+        let d = f16::from_le_bytes([blk[0], blk[1]]).to_f32();
+        let qs_all = &blk[2..66];
+        let sc_signs = &blk[66..98];
+        let mut out_idx = b * 256;
+        for ib32 in 0..8 {
+            let off = ib32 * 4;
+            let aux32 = u32::from_le_bytes([sc_signs[off], sc_signs[off + 1], sc_signs[off + 2], sc_signs[off + 3]]);
+            let db = d * (0.5 + (aux32 >> 28) as f32) * 0.5;
+            let qs = &qs_all[ib32 * 8..ib32 * 8 + 8];
+            for l in 0..4 {
+                let signs = KSIGNS_IQ2XS[((aux32 >> (7 * l)) & 127) as usize];
+                let g1 = IQ3XXS_GRID[qs[2 * l] as usize].to_le_bytes();
+                let g2 = IQ3XXS_GRID[qs[2 * l + 1] as usize].to_le_bytes();
+                for j in 0..4 {
+                    if out_idx + j < dst.len() {
+                        let s = if (signs & KMASK_IQ2XS[j]) != 0 { -1.0 } else { 1.0 };
+                        dst[out_idx + j] = db * g1[j] as f32 * s;
+                    }
+                    if out_idx + j + 4 < dst.len() {
+                        let s = if (signs & KMASK_IQ2XS[j + 4]) != 0 { -1.0 } else { 1.0 };
+                        dst[out_idx + j + 4] = db * g2[j] as f32 * s;
+                    }
+                }
+                out_idx += 8;
+            }
+        }
+    }
+}
+
+/// Dequantize GGUF IQ3_S (256 elems / 110 bytes).
+pub fn dequantize_iq3_s(src: &[u8], dst: &mut [f32]) {
+    let blocks = dst.len().div_ceil(256);
+    for b in 0..blocks {
+        let blk = &src[b * 110..(b + 1) * 110];
+        let d = f16::from_le_bytes([blk[0], blk[1]]).to_f32();
+        let qs_all = &blk[2..66];
+        let qh_all = &blk[66..74];
+        let signs_all = &blk[74..106];
+        let scales = &blk[106..110];
+        let mut out_idx = b * 256;
+        for pair in 0..4 {
+            let db1 = d * (1 + 2 * (scales[pair] & 0x0F) as i32) as f32;
+            let db2 = d * (1 + 2 * (scales[pair] >> 4) as i32) as f32;
+            let qs1 = &qs_all[pair * 16..pair * 16 + 8];
+            let qs2 = &qs_all[pair * 16 + 8..pair * 16 + 16];
+            let s1 = &signs_all[pair * 8..pair * 8 + 4];
+            let s2 = &signs_all[pair * 8 + 4..pair * 8 + 8];
+            let qh0 = qh_all[pair * 2] as usize;
+            let qh1 = qh_all[pair * 2 + 1] as usize;
+
+            for l in 0..4 {
+                let g1 = IQ3S_GRID[(qs1[2 * l] as usize) | ((qh0 << (8 - 2 * l)) & 256)].to_le_bytes();
+                let g2 = IQ3S_GRID[(qs1[2 * l + 1] as usize) | ((qh0 << (7 - 2 * l)) & 256)].to_le_bytes();
+                for j in 0..4 {
+                    if out_idx + j < dst.len() {
+                        let sg = if (s1[l] & KMASK_IQ2XS[j]) != 0 { -1.0 } else { 1.0 };
+                        dst[out_idx + j] = db1 * g1[j] as f32 * sg;
+                    }
+                    if out_idx + j + 4 < dst.len() {
+                        let sg = if (s1[l] & KMASK_IQ2XS[j + 4]) != 0 { -1.0 } else { 1.0 };
+                        dst[out_idx + j + 4] = db1 * g2[j] as f32 * sg;
+                    }
+                }
+                out_idx += 8;
+            }
+            for l in 0..4 {
+                let g1 = IQ3S_GRID[(qs2[2 * l] as usize) | ((qh1 << (8 - 2 * l)) & 256)].to_le_bytes();
+                let g2 = IQ3S_GRID[(qs2[2 * l + 1] as usize) | ((qh1 << (7 - 2 * l)) & 256)].to_le_bytes();
+                for j in 0..4 {
+                    if out_idx + j < dst.len() {
+                        let sg = if (s2[l] & KMASK_IQ2XS[j]) != 0 { -1.0 } else { 1.0 };
+                        dst[out_idx + j] = db2 * g1[j] as f32 * sg;
+                    }
+                    if out_idx + j + 4 < dst.len() {
+                        let sg = if (s2[l] & KMASK_IQ2XS[j + 4]) != 0 { -1.0 } else { 1.0 };
+                        dst[out_idx + j + 4] = db2 * g2[j] as f32 * sg;
+                    }
+                }
+                out_idx += 8;
+            }
+        }
+    }
+}
+
+/// Dequantize GGUF IQ1_S (256 elems / 50 bytes).
+pub fn dequantize_iq1_s(src: &[u8], dst: &mut [f32]) {
+    let blocks = dst.len().div_ceil(256);
+    for b in 0..blocks {
+        let blk = &src[b * 50..(b + 1) * 50];
+        let d = f16::from_le_bytes([blk[0], blk[1]]).to_f32();
+        let qs_all = &blk[2..34];
+        let qh_all = &blk[34..50];
+        let mut out_idx = b * 256;
+        for ib in 0..8 {
+            let qh = u16::from_le_bytes([qh_all[ib * 2], qh_all[ib * 2 + 1]]);
+            let dl = d * (2 * ((qh >> 12) & 7) + 1) as f32;
+            let delta = if (qh & 0x8000) != 0 { -IQ1S_DELTA } else { IQ1S_DELTA };
+            let qs = &qs_all[ib * 4..ib * 4 + 4];
+            for l in 0..4 {
+                let idx = (qs[l] as usize) | ((((qh >> (3 * l)) & 7) as usize) << 8);
+                let grid = IQ1S_GRID[idx].to_le_bytes();
+                for j in 0..8 {
+                    if out_idx < dst.len() {
+                        dst[out_idx] = dl * ((grid[j] as i8) as f32 + delta);
+                    }
+                    out_idx += 1;
+                }
+            }
+        }
+    }
+}
+
+/// Dequantize GGUF IQ1_M (256 elems / 56 bytes).
+pub fn dequantize_iq1_m(src: &[u8], dst: &mut [f32]) {
+    let blocks = dst.len().div_ceil(256);
+    for b in 0..blocks {
+        let blk = &src[b * 56..(b + 1) * 56];
+        let qs_all = &blk[0..32];
+        let qh_all = &blk[32..48];
+        let sc_bytes = &blk[48..56];
+        let sc = [
+            u16::from_le_bytes([sc_bytes[0], sc_bytes[1]]),
+            u16::from_le_bytes([sc_bytes[2], sc_bytes[3]]),
+            u16::from_le_bytes([sc_bytes[4], sc_bytes[5]]),
+            u16::from_le_bytes([sc_bytes[6], sc_bytes[7]]),
+        ];
+        let scale_bits =
+            (sc[0] >> 12) | ((sc[1] >> 8) & 0x00F0) | ((sc[2] >> 4) & 0x0F00) | (sc[3] & 0xF000);
+        let d = f16::from_bits(scale_bits).to_f32();
+        let mut out_idx = b * 256;
+        for ib in 0..8 {
+            let s_val = sc[ib / 2];
+            let shift = 6 * (ib % 2);
+            let dl1 = d * (2 * ((s_val >> shift) & 7) + 1) as f32;
+            let dl2 = d * (2 * ((s_val >> (shift + 3)) & 7) + 1) as f32;
+            let qs = &qs_all[ib * 4..ib * 4 + 4];
+            let qh = &qh_all[ib * 2..ib * 2 + 2];
+            let idxs = [
+                (qs[0] as usize) | (((qh[0] as usize) << 8) & 0x700),
+                (qs[1] as usize) | (((qh[0] as usize) << 4) & 0x700),
+                (qs[2] as usize) | (((qh[1] as usize) << 8) & 0x700),
+                (qs[3] as usize) | (((qh[1] as usize) << 4) & 0x700),
+            ];
+            let deltas = [
+                if (qh[0] & 0x08) != 0 { -IQ1S_DELTA } else { IQ1S_DELTA },
+                if (qh[0] & 0x80) != 0 { -IQ1S_DELTA } else { IQ1S_DELTA },
+                if (qh[1] & 0x08) != 0 { -IQ1S_DELTA } else { IQ1S_DELTA },
+                if (qh[1] & 0x80) != 0 { -IQ1S_DELTA } else { IQ1S_DELTA },
+            ];
+            for l in 0..4 {
+                let dl = if l < 2 { dl1 } else { dl2 };
+                let grid = IQ1S_GRID[idxs[l]].to_le_bytes();
+                for j in 0..8 {
+                    if out_idx < dst.len() {
+                        dst[out_idx] = dl * ((grid[j] as i8) as f32 + deltas[l]);
+                    }
+                    out_idx += 1;
+                }
+            }
+        }
+    }
+}
+
+/// Dequantize GGUF IQ4_NL (32 elems / 18 bytes).
+pub fn dequantize_iq4_nl(src: &[u8], dst: &mut [f32]) {
+    let blocks = dst.len().div_ceil(32);
+    for b in 0..blocks {
+        let blk = &src[b * 18..(b + 1) * 18];
+        let d = f16::from_le_bytes([blk[0], blk[1]]).to_f32();
+        let base = b * 32;
+        for j in 0..16 {
+            let byte = blk[2 + j];
+            if base + j < dst.len() {
+                dst[base + j] = d * KVALUES_IQ4NL[(byte & 0x0F) as usize] as f32;
+            }
+            if base + j + 16 < dst.len() {
+                dst[base + j + 16] = d * KVALUES_IQ4NL[(byte >> 4) as usize] as f32;
+            }
+        }
+    }
+}
+
+/// Dequantize GGUF IQ4_XS (256 elems / 136 bytes).
+pub fn dequantize_iq4_xs(src: &[u8], dst: &mut [f32]) {
+    let blocks = dst.len().div_ceil(256);
+    for b in 0..blocks {
+        let blk = &src[b * 136..(b + 1) * 136];
+        let d = f16::from_le_bytes([blk[0], blk[1]]).to_f32();
+        let scales_h = u16::from_le_bytes([blk[2], blk[3]]);
+        let scales_l = &blk[4..8];
+        let qs_all = &blk[8..136];
+        let base = b * 256;
+        for ib in 0..8 {
+            let ls = (((scales_l[ib / 2] >> (4 * (ib % 2))) & 0x0F) as i32)
+                | ((((scales_h >> (2 * ib)) & 3) as i32) << 4);
+            let dl = d * (ls - 32) as f32;
+            let qs = &qs_all[ib * 16..ib * 16 + 16];
+            let sub = base + ib * 32;
+            for j in 0..16 {
+                let byte = qs[j];
+                if sub + j < dst.len() {
+                    dst[sub + j] = dl * KVALUES_IQ4NL[(byte & 0x0F) as usize] as f32;
+                }
+                if sub + j + 16 < dst.len() {
+                    dst[sub + j + 16] = dl * KVALUES_IQ4NL[(byte >> 4) as usize] as f32;
+                }
+            }
+        }
+    }
+}
+
 /// Dequantize any supported `DType` buffer into `dst`.
 pub fn dequantize_row(dtype: DType, src: &[u8], dst: &mut [f32]) -> Result<()> {
     match dtype {
@@ -502,16 +1122,122 @@ pub fn dequantize_row(dtype: DType, src: &[u8], dst: &mut [f32]) -> Result<()> {
         DType::NVFP4 => dequantize_nvfp4(src, dst),
         DType::MXFP8 => dequantize_mxfp8(src, dst),
         DType::Q4_0 => dequantize_q4_0(src, dst),
+        DType::Q4_1 => dequantize_q4_1(src, dst),
+        DType::Q5_0 => dequantize_q5_0(src, dst),
+        DType::Q5_1 => dequantize_q5_1(src, dst),
         DType::Q8_0 => dequantize_q8_0(src, dst),
+        DType::Q2_K => dequantize_q2_k(src, dst),
+        DType::Q3_K => dequantize_q3_k(src, dst),
         DType::Q4_K => dequantize_q4_k(src, dst),
+        DType::Q5_K => dequantize_q5_k(src, dst),
         DType::Q6_K => dequantize_q6_k(src, dst),
-        other => {
-            return Err(GravelError::UnsupportedQuant(format!(
-                "dequantize not yet implemented for {other:?}"
-            )))
-        }
+        DType::IQ2XXS => dequantize_iq2_xxs(src, dst),
+        DType::IQ2XS => dequantize_iq2_xs(src, dst),
+        DType::IQ2S => dequantize_iq2_s(src, dst),
+        DType::IQ3XXS => dequantize_iq3_xxs(src, dst),
+        DType::IQ3S => dequantize_iq3_s(src, dst),
+        DType::IQ1S => dequantize_iq1_s(src, dst),
+        DType::IQ1M => dequantize_iq1_m(src, dst),
+        DType::IQ4NL => dequantize_iq4_nl(src, dst),
+        DType::IQ4XS => dequantize_iq4_xs(src, dst),
     }
     Ok(())
+}
+
+/// Parallel single-pass L1-cache-resident transcode from any GGML/K-quant/IQ-quant matrix into
+/// two-level native Blackwell `NVFP4` (4.5 bpw), returning `(packed_nvfp4_bytes, tensor_scale_f32)`.
+///
+/// Estimates `tensor_scale` from up to 16 evenly spaced rows (with 7× headroom below FP8 E4M3FN's
+/// 448.0 ceiling and >4000× headroom above its normal floor), eliminating multi-megabyte temp
+/// allocations during cold-expert promotion while preventing FP8 micro-scale underflow.
+pub fn transcode_matrix_to_nvfp4(
+    dtype: DType,
+    src: &[u8],
+    rows: usize,
+    cols: usize,
+) -> Result<(Vec<u8>, f32)> {
+    if dtype == DType::NVFP4 {
+        return Ok((src.to_vec(), 1.0));
+    }
+    let in_stride = dtype.bytes_for_elements(cols);
+    let out_stride = DType::NVFP4.bytes_for_elements(cols);
+
+    // Fast 16-row stride sample to anchor the FP32 global scale (tiny L1 buffer, zero big alloc)
+    let sample_count = rows.min(16).max(1);
+    let step = (rows / sample_count).max(1);
+    let mut sample_buf = vec![0.0f32; cols];
+    let mut sample_amax = 0.0f32;
+    for s in 0..sample_count {
+        let r = (s * step).min(rows.saturating_sub(1));
+        let src_row = &src[r * in_stride..(r + 1) * in_stride];
+        dequantize_row(dtype, src_row, &mut sample_buf)?;
+        for &v in &sample_buf {
+            sample_amax = sample_amax.max(v.abs());
+        }
+    }
+    // Map sample_amax to FP8 block scale ~64.0 (7x headroom up to 448.0, 4096x down to 0.0156)
+    let tensor_scale = if sample_amax > 0.0 {
+        sample_amax / (6.0 * 64.0)
+    } else {
+        1.0
+    };
+
+    let mut out = vec![0u8; rows * out_stride];
+    out.par_chunks_mut(out_stride)
+        .enumerate()
+        .try_for_each(|(r, dst_row)| -> Result<()> {
+            let mut tmp = vec![0.0f32; cols];
+            let src_row = &src[r * in_stride..(r + 1) * in_stride];
+            dequantize_row(dtype, src_row, &mut tmp)?;
+            let packed = quantize_nvfp4_scaled(&tmp, tensor_scale);
+            dst_row.copy_from_slice(&packed[..out_stride]);
+            Ok(())
+        })?;
+    Ok((out, tensor_scale))
+}
+
+/// Parallel row-wise transcode from any GGML quant matrix into native `Q8_0` for high-precision
+/// resident attention & LM-head projections on Blackwell PTX, returning `(bytes, tensor_scale_f32)`.
+pub fn transcode_matrix_to_q8_0(
+    dtype: DType,
+    src: &[u8],
+    rows: usize,
+    cols: usize,
+) -> Result<(Vec<u8>, f32)> {
+    if dtype == DType::Q8_0 {
+        return Ok((src.to_vec(), 1.0));
+    }
+    let in_stride = dtype.bytes_for_elements(cols);
+    let out_stride = DType::Q8_0.bytes_for_elements(cols);
+
+    let mut f32_buf = vec![0.0f32; rows * cols];
+    f32_buf
+        .par_chunks_mut(cols)
+        .enumerate()
+        .try_for_each(|(r, dst_row)| -> Result<()> {
+            let src_row = &src[r * in_stride..(r + 1) * in_stride];
+            dequantize_row(dtype, src_row, dst_row)
+        })?;
+
+    let global_amax = f32_buf
+        .par_iter()
+        .fold(|| 0.0f32, |m, &v| m.max(v.abs()))
+        .reduce(|| 0.0f32, f32::max);
+    // Keep Q8_0 FP16 scales solidly in full normal range even for 1e-3 weights
+    let tensor_scale = if global_amax > 0.0 && global_amax < 0.25 {
+        global_amax / 4.0
+    } else {
+        1.0
+    };
+
+    let mut out = vec![0u8; rows * out_stride];
+    out.par_chunks_mut(out_stride)
+        .zip(f32_buf.par_chunks(cols))
+        .for_each(|(dst_row, src_row)| {
+            let packed = quantize_q8_0_scaled(src_row, tensor_scale);
+            dst_row.copy_from_slice(&packed[..out_stride]);
+        });
+    Ok((out, tensor_scale))
 }
 
 /// Fast fused dot product between a quantized weight row and an f32 activation vector.
@@ -623,7 +1349,7 @@ pub fn dot_quantized_row(dtype: DType, row_bytes: &[u8], x: &[f32]) -> Result<f3
             }
             Ok(sum)
         }
-        DType::Q4_K | DType::Q6_K | DType::FP8E4M3 => {
+        _ => {
             let mut tmp = vec![0.0f32; k];
             dequantize_row(dtype, row_bytes, &mut tmp)?;
             let mut sum = 0.0f32;
@@ -632,7 +1358,6 @@ pub fn dot_quantized_row(dtype: DType, row_bytes: &[u8], x: &[f32]) -> Result<f3
             }
             Ok(sum)
         }
-        other => Err(GravelError::UnsupportedQuant(format!("dot_quantized_row({other:?})"))),
     }
 }
 
@@ -728,6 +1453,39 @@ mod tests {
         for r in 0..rows {
             assert!((y_ref[r] - y_q8[r]).abs() < 0.05, "Q8 mismatch at row {r}");
             assert!((y_ref[r] - y_nv[r]).abs() < 0.35, "NVFP4 mismatch at row {r}");
+        }
+    }
+
+    #[test]
+    fn test_two_level_nvfp4_tiny_weights_no_underflow() {
+        // Flint 1.1 / DeepSeek-V3 / Qwen4 expert weights have RMS ~0.0015 (which would underflow
+        // unscaled FP8 E4M3FN to 0.0 without two-level tensor_scale!).
+        let rows = 8;
+        let cols = 256;
+        let w: Vec<f32> = (0..rows * cols)
+            .map(|i| (((i * 37 + 13) % 101) as f32 - 50.0) * 0.00008)
+            .collect();
+        let x: Vec<f32> = (0..cols).map(|i| ((i % 13) as f32 - 6.0) * 0.3).collect();
+        let raw_f32: Vec<u8> = w.iter().flat_map(|v| v.to_le_bytes()).collect();
+
+        let (nv_bytes, nv_scale) = transcode_matrix_to_nvfp4(DType::F32, &raw_f32, rows, cols).unwrap();
+        let mut y_nv = vec![0.0f32; rows];
+        matvec_quantized_cpu(DType::NVFP4, &nv_bytes, rows, cols, &x, &mut y_nv).unwrap();
+        for v in &mut y_nv {
+            *v *= nv_scale;
+        }
+
+        let (q8_bytes, q8_scale) = transcode_matrix_to_q8_0(DType::F32, &raw_f32, rows, cols).unwrap();
+        let mut y_q8 = vec![0.0f32; rows];
+        matvec_quantized_cpu(DType::Q8_0, &q8_bytes, rows, cols, &x, &mut y_q8).unwrap();
+        for v in &mut y_q8 {
+            *v *= q8_scale;
+        }
+
+        for r in 0..rows {
+            let y_ref: f32 = (0..cols).map(|c| w[r * cols + c] * x[c]).sum();
+            assert!((y_ref - y_q8[r]).abs() < 5e-4, "scaled Q8 mismatch at {r}: ref={y_ref} got={}", y_q8[r]);
+            assert!((y_ref - y_nv[r]).abs() < 0.02, "scaled NVFP4 underflow/mismatch at {r}: ref={y_ref} got={}", y_nv[r]);
         }
     }
 }
