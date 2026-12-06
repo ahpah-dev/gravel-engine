@@ -1,0 +1,18 @@
+[package]
+name = "gravel-models"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "MoE architecture definitions (Inkling 2 Mini, Flint 1.1, Qwen4-35B-A3B, Gemma 4 26B A4B + uncensored variants), FP8 KV-cache, sampler, and Blackwell inference runtime"
+
+[dependencies]
+gravel-core.workspace = true
+gravel-cuda.workspace = true
+gravel-formats.workspace = true
+gravel-cache.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+rand.workspace = true
+rayon.workspace = true
+tracing.workspace = true

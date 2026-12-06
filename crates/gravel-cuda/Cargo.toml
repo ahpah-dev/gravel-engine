@@ -1,0 +1,12 @@
+[package]
+name = "gravel-cuda"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Zero-nvcc-dependency NVIDIA Blackwell (sm_120) CUDA Driver API, JIT PTX kernels, and dual-stream Async PCIe DMA engine"
+
+[dependencies]
+gravel-core.workspace = true
+libloading.workspace = true
+tracing.workspace = true

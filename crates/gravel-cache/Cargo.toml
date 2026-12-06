@@ -1,0 +1,11 @@
+[package]
+name = "gravel-cache"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Loop-aware S3-FIFO VRAM expert cache, strictly RAM-capped staging pool, and speculative cross-layer prefetcher for Gravel Engine"
+
+[dependencies]
+gravel-core.workspace = true
+serde.workspace = true

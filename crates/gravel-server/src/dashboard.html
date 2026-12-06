@@ -1,0 +1,235 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Gravel Engine — Blackwell MoE Telemetry & Chat</title>
+<link rel="icon" type="image/svg+xml" href="/assets/logo.svg" />
+<style>
+  :root {
+    --bg: #090b0f;
+    --panel: #11151d;
+    --panel-2: #171c27;
+    --border: #242c3b;
+    --text: #f1f5f9;
+    --muted: #94a3b8;
+    --green: #76b900;
+    --green-hi: #9ae619;
+    --amber: #f59e0b;
+    --cyan: #38bdf8;
+    --mono: ui-monospace, 'JetBrains Mono', Consolas, monospace;
+    --sans: Inter, 'Segoe UI', system-ui, -apple-system, sans-serif;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    background: radial-gradient(circle at 12% 0%, rgba(118,185,0,0.09), transparent 40%),
+                radial-gradient(circle at 88% 10%, rgba(245,158,11,0.08), transparent 38%),
+                var(--bg);
+    color: var(--text);
+    font-family: var(--sans);
+    min-height: 100vh;
+  }
+  header {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 14px 24px; border-bottom: 1px solid var(--border);
+    background: rgba(9,11,15,0.85); backdrop-filter: blur(10px);
+    position: sticky; top: 0; z-index: 10;
+  }
+  .brand { display: flex; align-items: center; gap: 12px; }
+  .brand img { width: 38px; height: 38px; border-radius: 9px; }
+  .brand h1 { margin: 0; font-size: 19px; letter-spacing: 2px; font-weight: 800; }
+  .badge {
+    font-family: var(--mono); font-size: 11px; font-weight: 700;
+    padding: 3px 8px; border-radius: 6px;
+    background: rgba(118,185,0,0.14); color: var(--green-hi);
+    border: 1px solid rgba(118,185,0,0.4);
+  }
+  .badge.amber { background: rgba(245,158,11,0.14); color: #fbbf24; border-color: rgba(245,158,11,0.4); }
+  main { max-width: 1280px; margin: 0 auto; padding: 22px 24px 48px; display: grid; gap: 20px; }
+  .grid-4 { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 14px; }
+  .card {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 14px; padding: 16px 18px;
+  }
+  .card h2 { margin: 0 0 10px; font-size: 13px; text-transform: uppercase; letter-spacing: 1.2px; color: var(--muted); }
+  .metric { font-size: 24px; font-weight: 800; font-family: var(--mono); }
+  .sub { font-size: 12px; color: var(--muted); margin-top: 4px; }
+  .bar { height: 7px; border-radius: 99px; background: #1e2636; overflow: hidden; margin-top: 10px; }
+  .bar > div { height: 100%; background: linear-gradient(90deg, var(--green), var(--amber)); transition: width 0.3s; }
+  .split { display: grid; grid-template-columns: 1.15fr 1fr; gap: 18px; }
+  @media (max-width: 960px) { .split { grid-template-columns: 1fr; } }
+  .controls { display: flex; gap: 10px; flex-wrap: wrap; margin-bottom: 14px; }
+  select, input, textarea, button {
+    font-family: var(--sans); background: var(--panel-2); color: var(--text);
+    border: 1px solid var(--border); border-radius: 9px; padding: 9px 12px; font-size: 13px;
+  }
+  button {
+    background: linear-gradient(135deg, var(--green), #5c9600); color: #081002;
+    font-weight: 700; border: none; cursor: pointer;
+  }
+  button:hover { filter: brightness(1.08); }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; font-family: var(--mono); }
+  td, th { padding: 8px 6px; border-bottom: 1px solid #1d2432; text-align: left; }
+  th { color: var(--muted); font-weight: 600; font-family: var(--sans); }
+  .chat-log {
+    height: 310px; overflow-y: auto; display: flex; flex-direction: column; gap: 10px;
+    padding: 12px; background: #0c0f15; border-radius: 10px; border: 1px solid var(--border);
+    margin-bottom: 10px; font-size: 13.5px; line-height: 1.5;
+  }
+  .msg { padding: 10px 12px; border-radius: 10px; max-width: 92%; white-space: pre-wrap; }
+  .msg.user { align-self: flex-end; background: #1d283a; border: 1px solid #2c3e59; }
+  .msg.assistant { align-self: flex-start; background: #131a14; border: 1px solid rgba(118,185,0,0.35); }
+  .code { font-family: var(--mono); font-size: 12px; background: #0c0f15; padding: 12px; border-radius: 9px; border: 1px solid var(--border); overflow-x: auto; color: #cbd5e1; }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <img src="/assets/logo.svg" alt="Gravel" />
+    <div>
+      <h1>GRAVEL ENGINE</h1>
+      <div style="font-size:11px;color:var(--muted);letter-spacing:1.4px">BLACKWELL MOE · STRICT LOW-RAM · APACHE 2.0</div>
+    </div>
+  </div>
+  <div style="display:flex;gap:8px;align-items:center">
+    <span id="gpu-badge" class="badge">PROBING GPU...</span>
+    <span class="badge amber">DIRECT-NVME · RAM-CAPPED</span>
+  </div>
+</header>
+
+<main>
+  <section class="grid-4">
+    <div class="card">
+      <h2>Blackwell GPU (Tier 0)</h2>
+      <div class="metric" id="m-gpu">—</div>
+      <div class="sub" id="m-gpu-sub">VRAM / Architecture</div>
+      <div class="bar"><div id="bar-vram" style="width:0%"></div></div>
+    </div>
+    <div class="card">
+      <h2>Host RAM Hard Cap (Tier 1)</h2>
+      <div class="metric" id="m-ram">—</div>
+      <div class="sub" id="m-ram-sub">OS Page-Cache Bypassed</div>
+      <div class="bar"><div id="bar-ram" style="width:0%"></div></div>
+    </div>
+    <div class="card">
+      <h2>S3-FIFO Expert Hit Rate</h2>
+      <div class="metric" id="m-hit">—</div>
+      <div class="sub" id="m-hit-sub">VRAM / RAM / NVMe fetches</div>
+    </div>
+    <div class="card">
+      <h2>Active Model</h2>
+      <div class="metric" id="m-model" style="font-size:16px">—</div>
+      <div class="sub" id="m-model-sub">OpenAI + Anthropic endpoints live</div>
+    </div>
+  </section>
+
+  <section class="split">
+    <div class="card">
+      <h2>Blackwell 3-Tier Placement Planner (Official & Uncensored MoEs)</h2>
+      <div class="controls">
+        <select id="plan-model">
+          <option value="inkling-2-mini">Inkling 2 Mini (26.4B Looped · A4.4B)</option>
+          <option value="flint-1.1">Flint 1.1 (39.8B Agentic · A2.5B)</option>
+          <option value="qwen4-35b-a3b">Qwen4-35B-A3B (35B + 20.5B Engram)</option>
+          <option value="gemma4-26b-a4b">Gemma 4 26B A4B (26B Hybrid · A4B)</option>
+        </select>
+        <input id="plan-ctx" type="number" value="32768" min="2048" step="4096" style="width:110px" title="Context tokens" />
+        <input id="plan-ram" type="number" value="2.0" min="0.5" max="32" step="0.5" style="width:92px" title="RAM Cap GiB" />
+        <button onclick="refreshPlan()">Compute Plan</button>
+      </div>
+      <table>
+        <tbody id="plan-table"></tbody>
+      </table>
+      <div id="plan-notes" class="sub" style="margin-top:12px;line-height:1.55"></div>
+    </div>
+
+    <div class="card">
+      <h2>Local Chat & Agent Playground</h2>
+      <div id="chat-log" class="chat-log">
+        <div class="msg assistant">Gravel Engine online. Connect OpenAI clients to <code>/v1/chat/completions</code> or Claude Code / Anthropic clients to <code>/v1/messages</code>.</div>
+      </div>
+      <div style="display:flex;gap:8px">
+        <input id="chat-input" style="flex:1" placeholder="Send a prompt to the active local model..." onkeydown="if(event.key==='Enter')sendChat()" />
+        <button onclick="sendChat()">Send</button>
+      </div>
+      <div style="margin-top:14px">
+        <h2>Drop-in Agent Endpoints</h2>
+        <div class="code">OPENAI_BASE_URL=http://127.0.0.1:11435/v1
+ANTHROPIC_BASE_URL=http://127.0.0.1:11435</div>
+      </div>
+    </div>
+  </section>
+</main>
+
+<script>
+const gi = b => (b / (1024**3)).toFixed(2) + ' GiB';
+
+async function refreshStatus() {
+  const res = await fetch('/api/status');
+  const s = await res.json();
+  document.getElementById('gpu-badge').textContent = s.gpu ? `${s.gpu.name} (${s.gpu.sm_arch})` : 'CPU FALLBACK';
+  document.getElementById('m-gpu').textContent = s.gpu ? gi(s.gpu.vram_bytes) : 'CPU Mode';
+  document.getElementById('m-gpu-sub').textContent = s.gpu
+    ? `${s.gpu.sm_count} SMs · ${s.gpu.mem_bandwidth_gbps.toFixed(0)} GB/s GDDR · NVFP4: ${s.gpu.native_nvfp4 ? 'ON' : 'EMU'}`
+    : 'No NVIDIA driver detected';
+  if (s.gpu && s.gpu.vram_bytes > 0) {
+    const usedPct = Math.min(100, Math.max(4, ((s.gpu.vram_bytes - s.gpu.free_vram_bytes) / s.gpu.vram_bytes) * 100));
+    document.getElementById('bar-vram').style.width = usedPct.toFixed(1) + '%';
+  }
+  document.getElementById('m-ram').textContent = gi(s.ram_cap_bytes) + ' cap';
+  document.getElementById('m-ram-sub').textContent = `Host total: ${gi(s.host.total_ram_bytes)} · Used by Gravel: ${gi(s.cache.ram_used_bytes)}`;
+  const ramPct = s.ram_cap_bytes > 0 ? Math.min(100, (s.cache.ram_used_bytes / s.ram_cap_bytes) * 100) : 0;
+  document.getElementById('bar-ram').style.width = Math.max(3, ramPct).toFixed(1) + '%';
+  const totalLookups = s.cache.vram_hits + s.cache.ram_hits + s.cache.nvme_fetches;
+  const hitPct = totalLookups > 0 ? ((s.cache.vram_hits / totalLookups) * 100).toFixed(1) + '%' : '100.0%';
+  document.getElementById('m-hit').textContent = hitPct;
+  document.getElementById('m-hit-sub').textContent = `VRAM ${s.cache.vram_hits} · RAM ${s.cache.ram_hits} · NVMe ${s.cache.nvme_fetches}`;
+  document.getElementById('m-model').textContent = s.loaded_model || 'Planner / Standby Mode';
+  document.getElementById('m-model-sub').textContent = s.loaded_model
+    ? `${s.loaded_family} · Direct-IO: ${s.direct_io ? 'ON' : 'FALLBACK'}`
+    : 'Pass --model <file.gguf> to serve live weights';
+}
+
+async function refreshPlan() {
+  const m = document.getElementById('plan-model').value;
+  const ctx = document.getElementById('plan-ctx').value;
+  const ram = document.getElementById('plan-ram').value;
+  const res = await fetch(`/api/plan?model=${encodeURIComponent(m)}&ctx=${ctx}&ram_cap_gb=${ram}`);
+  const p = await res.json();
+  const rows = [
+    ['Target GPU / Quant', `${p.gpu_name} (${p.sm_arch}) · ${p.quant} + ${p.kv_dtype} KV`],
+    ['Tier 0 · VRAM Resident + KV', `${gi(p.vram_always_resident_bytes)} weights + ${gi(p.vram_kv_cache_bytes)} KV (${p.context_length.toLocaleString()} ctx)`],
+    ['Tier 0 · S3-FIFO Expert Cache', `${gi(p.vram_expert_cache_bytes)} (${p.vram_cached_expert_slots}/${p.total_expert_slots} slots · ${p.vram_expert_coverage_pct.toFixed(1)}%)`],
+    ['Tier 1 · Host RAM Hard Cap', `${gi(p.ram_cap_bytes)} total (${gi(p.ram_pinned_ring_bytes)} pinned DMA ring + ${gi(p.ram_warm_expert_bytes)} warm)`],
+    ['Tier 2 · Direct-NVMe Cold', `${gi(p.nvme_cold_expert_bytes)} experts + ${gi(p.nvme_engram_streamed_bytes)} Engram PLE`],
+    ['Projected Hit Rate / Decode', `${(p.expected_vram_hit_rate*100).toFixed(1)}% VRAM hit · ~${p.estimated_decode_tok_s.toFixed(1)} tok/s decode`],
+  ];
+  document.getElementById('plan-table').innerHTML = rows.map(([k,v]) => `<tr><th>${k}</th><td>${v}</td></tr>`).join('');
+  document.getElementById('plan-notes').innerHTML = p.notes.map(n => `• ${n}`).join('<br/>');
+}
+
+async function sendChat() {
+  const inp = document.getElementById('chat-input');
+  const text = inp.value.trim();
+  if (!text) return;
+  inp.value = '';
+  const log = document.getElementById('chat-log');
+  log.innerHTML += `<div class="msg user">${text.replace(/</g,'&lt;')}</div>`;
+  const res = await fetch('/v1/chat/completions', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ model: 'gravel-local', messages: [{ role: 'user', content: text }], max_tokens: 128 })
+  });
+  const data = await res.json();
+  const reply = data.choices?.[0]?.message?.content || data.error?.message || JSON.stringify(data);
+  log.innerHTML += `<div class="msg assistant">${reply.replace(/</g,'&lt;')}</div>`;
+  log.scrollTop = log.scrollHeight;
+  refreshStatus();
+}
+
+refreshStatus();
+refreshPlan();
+setInterval(refreshStatus, 5000);
+</script>
+</body>
+</html>

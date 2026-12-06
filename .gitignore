@@ -1,0 +1,26 @@
+# Rust build artifacts
+/target/
+**/*.rs.bk
+Cargo.lock
+
+# CMake / CUDA build directories
+/kernels/build/
+*.o
+*.obj
+*.cubin
+*.fatbin
+*.pdb
+*.ilk
+
+# Models & local caches
+*.gguf
+*.safetensors
+*.bin
+/.gravel-cache/
+/models/
+
+# OS & editor junk
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

@@ -1,0 +1,24 @@
+[package]
+name = "gravel-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Gravel Engine CLI: Blackwell MoE inference, low-RAM planner, hardware benchmarks, Hugging Face puller, and OpenAI/Anthropic server"
+
+[[bin]]
+name = "gravel"
+path = "src/main.rs"
+
+[dependencies]
+gravel-core.workspace = true
+gravel-cuda.workspace = true
+gravel-formats.workspace = true
+gravel-models.workspace = true
+gravel-server.workspace = true
+clap.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+ureq.workspace = true
+serde_json.workspace = true

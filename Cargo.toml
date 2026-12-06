@@ -1,0 +1,54 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/gravel-core",
+    "crates/gravel-cuda",
+    "crates/gravel-formats",
+    "crates/gravel-cache",
+    "crates/gravel-models",
+    "crates/gravel-server",
+    "crates/gravel-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "Apache-2.0"
+authors = ["Gravel Engine Contributors"]
+repository = "https://github.com/ahpah-dev/gravel-engine"
+homepage = "https://github.com/ahpah-dev/gravel-engine"
+description = "Blackwell-optimized, low-RAM Mixture-of-Experts (MoE) inference engine"
+keywords = ["llm", "moe", "blackwell", "cuda", "inference"]
+categories = ["science", "command-line-utilities"]
+
+[workspace.dependencies]
+gravel-core = { path = "crates/gravel-core" }
+gravel-cuda = { path = "crates/gravel-cuda" }
+gravel-formats = { path = "crates/gravel-formats" }
+gravel-cache = { path = "crates/gravel-cache" }
+gravel-models = { path = "crates/gravel-models" }
+gravel-server = { path = "crates/gravel-server" }
+
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+half = { version = "2.4", features = ["bytemuck"] }
+rayon = "1.10"
+rand = "0.8"
+libloading = "0.8"
+memmap2 = "0.9"
+tokio = { version = "1.40", features = ["rt-multi-thread", "macros", "net", "sync", "time", "signal", "fs", "io-util"] }
+axum = { version = "0.7", features = ["json"] }
+tower-http = { version = "0.6", features = ["cors"] }
+tokio-stream = { version = "0.1", features = ["sync"] }
+futures-core = "0.3"
+clap = { version = "4.5", features = ["derive"] }
+ureq = { version = "2.10", default-features = false, features = ["tls", "json"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
