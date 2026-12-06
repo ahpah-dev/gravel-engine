@@ -89,6 +89,19 @@ enum Commands {
         ctx: usize,
     },
 
+    /// Launch the native Gravel Desktop Studio window (Unsloth-style UI + live HF Library)
+    Desktop {
+        /// Optional local GGUF model to load immediately
+        #[arg(short, long)]
+        model: Option<PathBuf>,
+        #[arg(long, default_value_t = 11435)]
+        port: u16,
+        #[arg(long, default_value_t = 2.0)]
+        ram_cap_gb: f64,
+        #[arg(long, default_value_t = 16384)]
+        ctx: usize,
+    },
+
     /// Pull any official or uncensored/abliterated GGUF straight from Hugging Face
     Pull {
         /// Hugging Face repo ID (e.g. unsloth/Inkling-2-Mini-GGUF or any community uncensored repo)
@@ -145,6 +158,12 @@ async fn run_cli(cli: Cli) -> Result<()> {
             ram_cap_gb,
             ctx,
         } => cmd_serve(model, &host, port, ram_cap_gb, ctx).await,
+        Commands::Desktop {
+            model,
+            port,
+            ram_cap_gb,
+            ctx,
+        } => cmd_desktop(model, port, ram_cap_gb, ctx).await,
         Commands::Pull { repo, file, out } => cmd_pull(&repo, &file, &out),
     }
 }
@@ -408,6 +427,60 @@ async fn cmd_serve(
     println!("OpenAI API endpoint     : http://{addr}/v1/chat/completions");
     println!("Anthropic API endpoint  : http://{addr}/v1/messages");
     gravel_server::serve(addr, engine, ram_cap_bytes).await
+}
+
+async fn cmd_desktop(
+    model: Option<PathBuf>,
+    port: u16,
+    ram_cap_gb: f64,
+    ctx: usize,
+) -> Result<()> {
+    // Prefer sibling native `gravel-desktop` binary if built alongside `gravel`
+    if let Ok(exe) = std::env::current_exe() {
+        let sibling_name = if cfg!(windows) { "gravel-desktop.exe" } else { "gravel-desktop" };
+        let sibling = exe.with_file_name(sibling_name);
+        if sibling.exists() {
+            let mut cmd = std::process::Command::new(&sibling);
+            cmd.arg("--port").arg(port.to_string());
+            cmd.arg("--ram-cap-gb").arg(ram_cap_gb.to_string());
+            if let Some(m) = &model {
+                cmd.arg("--model").arg(m);
+            }
+            let _ = cmd.spawn()?;
+            println!("Launched native Gravel Desktop ({})", sibling.display());
+            return Ok(());
+        }
+    }
+
+    // Fallback: start server and open an app-mode Edge/Chrome window (or default browser)
+    let url = format!("http://127.0.0.1:{port}/");
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(600));
+        #[cfg(windows)]
+        {
+            let edge = r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe";
+            if std::path::Path::new(edge).exists() {
+                let _ = std::process::Command::new(edge)
+                    .arg(format!("--app={url}"))
+                    .arg("--window-size=1380,860")
+                    .spawn();
+            } else {
+                let _ = std::process::Command::new("cmd")
+                    .args(["/C", "start", "", &url])
+                    .spawn();
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let _ = std::process::Command::new("open").arg(&url).spawn();
+        }
+        #[cfg(target_os = "linux")]
+        {
+            let _ = std::process::Command::new("xdg-open").arg(&url).spawn();
+        }
+    });
+
+    cmd_serve(model, "127.0.0.1", port, ram_cap_gb, ctx).await
 }
 
 fn cmd_pull(repo: &str, file: &str, out_dir: &PathBuf) -> Result<()> {

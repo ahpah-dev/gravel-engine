@@ -19,12 +19,39 @@
 </p>
 
 <p align="center">
+  <a href="#gravel-desktop">Gravel Desktop &amp; HF Library</a> ·
   <a href="#why-gravel">Why Gravel</a> ·
   <a href="#supported-models">Supported Models (Official &amp; Uncensored)</a> ·
   <a href="#blackwell-benchmarks">RTX 5070 Benchmarks</a> ·
   <a href="#quickstart">Quickstart</a> ·
   <a href="docs/ARCHITECTURE.md">Architecture</a>
 </p>
+
+---
+
+## Gravel Desktop (Unsloth-Style Studio + Live Hugging Face Library)
+
+Gravel ships with a **native `6.1 MB` WebView2 / WKWebView desktop app (`gravel-desktop`)** inspired by Unsloth Desktop—zero Electron bloat, instant startup, and direct integration with the **Hugging Face Hub**:
+
+<p align="center">
+  <img src="assets/gravel-desktop-hf.png" alt="Gravel Desktop — Hugging Face Model Library & Blackwell MoE Studio" width="100%">
+</p>
+
+- **Live Hugging Face Model Library:** Search any repo on Hugging Face, filter by **Featured Blackwell MoEs**, **Uncensored / Abliterated**, **Unsloth Dynamic GGUFs**, or **NVFP4 / MXFP8**, inspect every quantization file with automatic **Blackwell Fit badges** (`VRAM Native`, `S3-FIFO Fast ≤2 GiB RAM`, `Direct-NVMe Stream`), and pull directly with live progress & cancel controls.
+- **Auto-Discovered Local Library (`My Models`):** Automatically scans Gravel Library (`~/.gravel/models`), **Hugging Face Hub Cache** (`~/.cache/huggingface/hub`), **LM Studio**, **Strata**, and custom folders—so models you already downloaded are 1-click loadable without duplicating gigabytes.
+- **Chat Studio:** Persistent multi-thread chat history, live SSE token streaming, collapsible `<think>` / `<|thought|>` reasoning drawers, syntax-formatted code blocks with 1-click copy, and a collapsible right-hand Inference Controls panel (System Prompt, Temperature, Top-P, Min-P, Top-K, Repeat Penalty).
+- **Blackwell Lab:** Visual 3-tier VRAM / Hard-Capped RAM / Direct-NVMe placement bar plus a 1-click live RTX 50-series hardware benchmark.
+
+Launch Gravel Desktop:
+```bash
+# Windows 1-click launcher
+.\Gravel-Desktop.bat
+
+# Or from Cargo / CLI
+cargo run --release --bin gravel-desktop
+# or
+./target/release/gravel desktop
+```
 
 ---
 
@@ -137,8 +164,9 @@ cmake --build kernels/build --config Release
 - `crates/gravel-formats` — Full GGUF v2/v3 parser & writer (with multi-part + Engram sidecar discovery), SafeTensors + `config.json` loader, BPE/SentencePiece tokenizer, and unbuffered Direct-NVMe `DirectFileReader`.
 - `crates/gravel-cache` — Loop-aware S3-FIFO VRAM expert cache directory, hard-capped `BoundedRamPool`, and online cross-layer Markov `ExpertPrefetcher`.
 - `crates/gravel-models` — Inkling 2 Mini, Flint 1.1, Qwen4-35B-A3B, and Gemma 4 26B A4B (official & uncensored) configs, FP8 E4M3 KV-cache + DeltaNet state, sampler, reasoning/tool-call parsers, and `GravelEngine` runtime.
-- `crates/gravel-server` — Axum HTTP server exposing `/v1/chat/completions`, `/v1/messages`, `/api/status`, `/api/plan`, and the embedded dark Blackwell dashboard UI.
-- `crates/gravel-cli` — Single `gravel` binary (`doctor`, `bench`, `plan`, `models`, `inspect`, `run`, `serve`, `pull`).
+- `crates/gravel-server` — Axum HTTP/SSE server exposing OpenAI (`/v1/chat/completions`, `/v1/models`), Anthropic (`/v1/messages`), live Hugging Face Hub search/quant-inspection/downloads (`/api/hf/*`, `/api/downloads`), multi-cache local model auto-scanner (`/api/local-models`), and the embedded Gravel Desktop Studio UI.
+- `crates/gravel-desktop` — Native `tao` + `wry` (WebView2 / WKWebView / WebKitGTK) desktop application wrapping `gravel-server` in a single `6.1 MB` binary.
+- `crates/gravel-cli` — Single `gravel` binary (`desktop`, `doctor`, `bench`, `plan`, `models`, `inspect`, `run`, `serve`, `pull`).
 
 ---
 

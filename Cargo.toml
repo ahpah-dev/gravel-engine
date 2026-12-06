@@ -8,6 +8,7 @@ members = [
     "crates/gravel-models",
     "crates/gravel-server",
     "crates/gravel-cli",
+    "crates/gravel-desktop",
 ]
 
 [workspace.package]

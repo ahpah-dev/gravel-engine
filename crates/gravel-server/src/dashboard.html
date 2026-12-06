@@ -3,233 +3,1279 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>Gravel Engine — Blackwell MoE Telemetry & Chat</title>
+<title>Gravel Desktop — Blackwell MoE Studio & HF Library</title>
 <link rel="icon" type="image/svg+xml" href="/assets/logo.svg" />
 <style>
   :root {
-    --bg: #090b0f;
-    --panel: #11151d;
-    --panel-2: #171c27;
-    --border: #242c3b;
+    --bg: #080a0e;
+    --bg-elev: #0e1117;
+    --panel: #121720;
+    --panel-2: #181f2b;
+    --panel-hover: #1d2534;
+    --border: #222b3a;
+    --border-hi: #303d52;
     --text: #f1f5f9;
-    --muted: #94a3b8;
+    --text-2: #cbd5e1;
+    --muted: #8492a6;
     --green: #76b900;
     --green-hi: #9ae619;
+    --green-dim: rgba(118, 185, 0, 0.14);
     --amber: #f59e0b;
+    --amber-dim: rgba(245, 158, 11, 0.14);
     --cyan: #38bdf8;
-    --mono: ui-monospace, 'JetBrains Mono', Consolas, monospace;
+    --purple: #a78bfa;
+    --red: #f87171;
+    --mono: ui-monospace, 'JetBrains Mono', 'Cascadia Code', Consolas, monospace;
     --sans: Inter, 'Segoe UI', system-ui, -apple-system, sans-serif;
+    --radius: 12px;
   }
   * { box-sizing: border-box; }
-  body {
-    margin: 0;
-    background: radial-gradient(circle at 12% 0%, rgba(118,185,0,0.09), transparent 40%),
-                radial-gradient(circle at 88% 10%, rgba(245,158,11,0.08), transparent 38%),
-                var(--bg);
-    color: var(--text);
-    font-family: var(--sans);
-    min-height: 100vh;
+  html, body { height: 100%; margin: 0; overflow: hidden; background: var(--bg); color: var(--text); font-family: var(--sans); }
+  ::-webkit-scrollbar { width: 7px; height: 7px; }
+  ::-webkit-scrollbar-track { background: transparent; }
+  ::-webkit-scrollbar-thumb { background: #263042; border-radius: 99px; }
+  ::-webkit-scrollbar-thumb:hover { background: #36455e; }
+
+  /* App Shell */
+  .app { display: grid; grid-template-columns: 262px 1fr; height: 100vh; width: 100vw; }
+
+  /* Left Sidebar (Unsloth Desktop Style) */
+  .sidebar {
+    background: var(--bg-elev);
+    border-right: 1px solid var(--border);
+    display: flex; flex-direction: column;
+    overflow: hidden;
+    user-select: none;
   }
-  header {
+  .brand-row {
+    display: flex; align-items: center; gap: 10px;
+    padding: 14px 16px 12px;
+    border-bottom: 1px solid var(--border);
+  }
+  .brand-row img { width: 34px; height: 34px; border-radius: 9px; object-fit: cover; border: 1px solid #2b3547; }
+  .brand-title { font-size: 15px; font-weight: 800; letter-spacing: 1.8px; line-height: 1.1; }
+  .brand-sub { font-size: 10px; color: var(--muted); letter-spacing: 1.2px; margin-top: 2px; font-family: var(--mono); }
+  .sm-pill {
+    margin-left: auto; font-family: var(--mono); font-size: 10px; font-weight: 700;
+    padding: 2px 6px; border-radius: 5px;
+    background: var(--green-dim); color: var(--green-hi); border: 1px solid rgba(118,185,0,0.4);
+  }
+
+  .new-chat-wrap { padding: 12px 12px 6px; }
+  .btn-primary {
+    width: 100%; display: inline-flex; align-items: center; justify-content: center; gap: 7px;
+    background: linear-gradient(135deg, var(--green), #5f9900);
+    color: #061001; font-weight: 700; font-size: 13px;
+    border: none; border-radius: 10px; padding: 9px 14px; cursor: pointer;
+    transition: transform .1s, filter .15s;
+  }
+  .btn-primary:hover { filter: brightness(1.09); }
+  .btn-primary:active { transform: scale(0.985); }
+  .btn-secondary {
+    display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+    background: var(--panel-2); color: var(--text); font-weight: 600; font-size: 12.5px;
+    border: 1px solid var(--border); border-radius: 9px; padding: 7px 12px; cursor: pointer;
+    transition: background .15s, border-color .15s;
+  }
+  .btn-secondary:hover { background: var(--panel-hover); border-color: var(--border-hi); }
+  .btn-danger {
+    background: rgba(248,113,113,0.12); color: var(--red); border: 1px solid rgba(248,113,113,0.35);
+    border-radius: 8px; padding: 6px 10px; font-size: 12px; font-weight: 600; cursor: pointer;
+  }
+  .btn-danger:hover { background: rgba(248,113,113,0.22); }
+
+  .nav-group { padding: 6px 10px; display: flex; flex-direction: column; gap: 3px; }
+  .nav-item {
+    display: flex; align-items: center; gap: 10px;
+    padding: 9px 11px; border-radius: 9px; cursor: pointer;
+    color: var(--text-2); font-size: 13px; font-weight: 500;
+    border: 1px solid transparent; transition: background .12s, color .12s;
+  }
+  .nav-item:hover { background: rgba(255,255,255,0.04); color: var(--text); }
+  .nav-item.active {
+    background: var(--green-dim); color: var(--green-hi);
+    border-color: rgba(118,185,0,0.32); font-weight: 600;
+  }
+  .nav-item .count {
+    margin-left: auto; font-family: var(--mono); font-size: 10.5px;
+    padding: 1px 6px; border-radius: 99px; background: var(--panel-2); color: var(--muted);
+  }
+  .nav-item.active .count { background: rgba(118,185,0,0.25); color: var(--green-hi); }
+
+  .section-label {
+    padding: 10px 16px 6px; font-size: 10.5px; font-weight: 700;
+    text-transform: uppercase; letter-spacing: 1.2px; color: var(--muted);
     display: flex; align-items: center; justify-content: space-between;
-    padding: 14px 24px; border-bottom: 1px solid var(--border);
-    background: rgba(9,11,15,0.85); backdrop-filter: blur(10px);
-    position: sticky; top: 0; z-index: 10;
   }
-  .brand { display: flex; align-items: center; gap: 12px; }
-  .brand img { width: 38px; height: 38px; border-radius: 9px; }
-  .brand h1 { margin: 0; font-size: 19px; letter-spacing: 2px; font-weight: 800; }
-  .badge {
-    font-family: var(--mono); font-size: 11px; font-weight: 700;
-    padding: 3px 8px; border-radius: 6px;
-    background: rgba(118,185,0,0.14); color: var(--green-hi);
-    border: 1px solid rgba(118,185,0,0.4);
+  .chat-sessions {
+    flex: 1; overflow-y: auto; padding: 0 10px 10px; display: flex; flex-direction: column; gap: 2px;
   }
-  .badge.amber { background: rgba(245,158,11,0.14); color: #fbbf24; border-color: rgba(245,158,11,0.4); }
-  main { max-width: 1280px; margin: 0 auto; padding: 22px 24px 48px; display: grid; gap: 20px; }
-  .grid-4 { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 14px; }
-  .card {
-    background: var(--panel); border: 1px solid var(--border); border-radius: 14px; padding: 16px 18px;
+  .session-row {
+    display: flex; align-items: center; gap: 8px;
+    padding: 7px 10px; border-radius: 8px; cursor: pointer;
+    font-size: 12.5px; color: var(--muted);
   }
-  .card h2 { margin: 0 0 10px; font-size: 13px; text-transform: uppercase; letter-spacing: 1.2px; color: var(--muted); }
-  .metric { font-size: 24px; font-weight: 800; font-family: var(--mono); }
-  .sub { font-size: 12px; color: var(--muted); margin-top: 4px; }
-  .bar { height: 7px; border-radius: 99px; background: #1e2636; overflow: hidden; margin-top: 10px; }
-  .bar > div { height: 100%; background: linear-gradient(90deg, var(--green), var(--amber)); transition: width 0.3s; }
-  .split { display: grid; grid-template-columns: 1.15fr 1fr; gap: 18px; }
-  @media (max-width: 960px) { .split { grid-template-columns: 1fr; } }
-  .controls { display: flex; gap: 10px; flex-wrap: wrap; margin-bottom: 14px; }
-  select, input, textarea, button {
-    font-family: var(--sans); background: var(--panel-2); color: var(--text);
-    border: 1px solid var(--border); border-radius: 9px; padding: 9px 12px; font-size: 13px;
+  .session-row:hover { background: rgba(255,255,255,0.04); color: var(--text); }
+  .session-row.active { background: var(--panel-2); color: var(--text); font-weight: 600; }
+  .session-title { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .session-del { opacity: 0; background: none; border: none; color: var(--muted); cursor: pointer; padding: 2px 4px; font-size: 13px; }
+  .session-row:hover .session-del { opacity: 1; }
+  .session-del:hover { color: var(--red); }
+
+  /* Bottom Sidebar Live Hardware Telemetry */
+  .hw-footer {
+    border-top: 1px solid var(--border); padding: 11px 14px;
+    background: #0b0e14; display: flex; flex-direction: column; gap: 8px;
   }
-  button {
-    background: linear-gradient(135deg, var(--green), #5c9600); color: #081002;
-    font-weight: 700; border: none; cursor: pointer;
+  .hw-row { display: flex; justify-content: space-between; font-size: 11px; font-family: var(--mono); color: var(--muted); }
+  .hw-row strong { color: var(--text-2); }
+  .mini-bar { height: 5px; border-radius: 99px; background: #1d2433; overflow: hidden; margin-top: 3px; }
+  .mini-bar > div { height: 100%; transition: width .3s; }
+  .mini-bar .vram { background: linear-gradient(90deg, var(--green), #a3e635); }
+  .mini-bar .ram { background: linear-gradient(90deg, var(--amber), #fbbf24); }
+
+  /* Main Area */
+  .main-col { display: flex; flex-direction: column; height: 100vh; overflow: hidden; min-width: 0; }
+
+  /* Top Bar */
+  .topbar {
+    height: 54px; min-height: 54px;
+    border-bottom: 1px solid var(--border);
+    background: rgba(14,17,23,0.92); backdrop-filter: blur(10px);
+    padding: 0 18px; display: flex; align-items: center; gap: 12px;
   }
-  button:hover { filter: brightness(1.08); }
-  table { width: 100%; border-collapse: collapse; font-size: 13px; font-family: var(--mono); }
-  td, th { padding: 8px 6px; border-bottom: 1px solid #1d2432; text-align: left; }
-  th { color: var(--muted); font-weight: 600; font-family: var(--sans); }
-  .chat-log {
-    height: 310px; overflow-y: auto; display: flex; flex-direction: column; gap: 10px;
-    padding: 12px; background: #0c0f15; border-radius: 10px; border: 1px solid var(--border);
-    margin-bottom: 10px; font-size: 13.5px; line-height: 1.5;
+  .model-pill {
+    display: flex; align-items: center; gap: 9px;
+    background: var(--panel); border: 1px solid var(--border-hi);
+    border-radius: 10px; padding: 6px 12px; cursor: pointer;
+    max-width: 440px; transition: border-color .15s;
   }
-  .msg { padding: 10px 12px; border-radius: 10px; max-width: 92%; white-space: pre-wrap; }
-  .msg.user { align-self: flex-end; background: #1d283a; border: 1px solid #2c3e59; }
-  .msg.assistant { align-self: flex-start; background: #131a14; border: 1px solid rgba(118,185,0,0.35); }
-  .code { font-family: var(--mono); font-size: 12px; background: #0c0f15; padding: 12px; border-radius: 9px; border: 1px solid var(--border); overflow-x: auto; color: #cbd5e1; }
+  .model-pill:hover { border-color: var(--green); }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); flex-shrink: 0; }
+  .dot.live { background: var(--green-hi); box-shadow: 0 0 8px var(--green); }
+  .model-pill-name { font-size: 13px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .tag {
+    font-family: var(--mono); font-size: 10px; font-weight: 700;
+    padding: 2px 6px; border-radius: 5px; white-space: nowrap;
+    background: var(--panel-2); color: var(--text-2); border: 1px solid var(--border);
+  }
+  .tag.green { background: var(--green-dim); color: var(--green-hi); border-color: rgba(118,185,0,0.4); }
+  .tag.amber { background: var(--amber-dim); color: #fbbf24; border-color: rgba(245,158,11,0.4); }
+  .tag.cyan { background: rgba(56,189,248,0.14); color: #7dd3fc; border-color: rgba(56,189,248,0.35); }
+  .tag.purple { background: rgba(167,139,250,0.14); color: #c4b5fd; border-color: rgba(167,139,250,0.38); }
+  .topbar-right { margin-left: auto; display: flex; align-items: center; gap: 8px; }
+
+  /* Workspace Views */
+  .view { display: none; flex: 1; overflow: hidden; min-height: 0; }
+  .view.active { display: flex; }
+
+  /* ===== CHAT STUDIO ===== */
+  .chat-layout { display: flex; flex: 1; min-height: 0; width: 100%; }
+  .chat-center { flex: 1; display: flex; flex-direction: column; min-width: 0; position: relative; }
+  .chat-scroll { flex: 1; overflow-y: auto; padding: 24px 28px 18px; display: flex; flex-direction: column; gap: 16px; }
+  .chat-inner { max-width: 820px; width: 100%; margin: 0 auto; display: flex; flex-direction: column; gap: 16px; }
+
+  .welcome {
+    margin: auto; max-width: 720px; text-align: center; padding: 28px 12px;
+  }
+  .welcome img { width: 72px; height: 72px; border-radius: 18px; border: 1px solid var(--border-hi); box-shadow: 0 12px 36px rgba(118,185,0,0.16); }
+  .welcome h1 { margin: 14px 0 6px; font-size: 24px; font-weight: 800; letter-spacing: 0.4px; }
+  .welcome p { margin: 0 0 22px; color: var(--muted); font-size: 13.5px; line-height: 1.55; }
+  .starter-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 10px; text-align: left; }
+  .starter-card {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 12px;
+    padding: 13px 14px; cursor: pointer; transition: border-color .15s, background .15s;
+  }
+  .starter-card:hover { border-color: var(--green); background: var(--panel-2); }
+  .starter-card strong { display: block; font-size: 13px; margin-bottom: 4px; color: var(--text); }
+  .starter-card span { font-size: 12px; color: var(--muted); }
+
+  .bubble-wrap { display: flex; flex-direction: column; gap: 5px; }
+  .bubble-wrap.user { align-items: flex-end; }
+  .bubble {
+    padding: 12px 16px; border-radius: 14px; max-width: 88%;
+    font-size: 14px; line-height: 1.6; word-wrap: break-word;
+  }
+  .bubble.user { background: #1a2436; border: 1px solid #2b3c58; color: var(--text); white-space: pre-wrap; }
+  .bubble.assistant { background: var(--panel); border: 1px solid var(--border); color: var(--text); width: 100%; max-width: 100%; }
+  .bubble pre {
+    background: #080a0f; border: 1px solid var(--border); border-radius: 9px;
+    padding: 11px 13px; overflow-x: auto; font-family: var(--mono); font-size: 12.5px; margin: 10px 0;
+  }
+  .bubble code { font-family: var(--mono); font-size: 12.5px; background: rgba(255,255,255,0.06); padding: 1px 5px; border-radius: 4px; }
+  .bubble pre code { background: none; padding: 0; }
+  .think-box {
+    background: #0d121a; border: 1px dashed #2e3b52; border-radius: 9px;
+    padding: 8px 12px; margin-bottom: 10px; font-size: 12.5px; color: var(--muted);
+  }
+  .think-box summary { cursor: pointer; font-weight: 600; color: #a78bfa; user-select: none; }
+  .msg-meta { font-family: var(--mono); font-size: 11px; color: var(--muted); display: flex; gap: 10px; padding: 0 4px; }
+
+  .composer-wrap { padding: 12px 28px 18px; border-top: 1px solid var(--border); background: var(--bg-elev); }
+  .composer {
+    max-width: 820px; margin: 0 auto;
+    background: var(--panel); border: 1px solid var(--border-hi); border-radius: 14px;
+    padding: 10px 12px; display: flex; align-items: flex-end; gap: 10px;
+  }
+  .composer:focus-within { border-color: var(--green); }
+  .composer textarea {
+    flex: 1; background: transparent; border: none; outline: none; resize: none;
+    color: var(--text); font-family: var(--sans); font-size: 14px; line-height: 1.5;
+    max-height: 160px; min-height: 26px;
+  }
+
+  /* Right Parameter Drawer */
+  .param-drawer {
+    width: 300px; border-left: 1px solid var(--border); background: var(--bg-elev);
+    padding: 16px; overflow-y: auto; display: flex; flex-direction: column; gap: 14px;
+  }
+  .param-drawer.hidden { display: none; }
+  .param-drawer h3 { margin: 0; font-size: 12px; text-transform: uppercase; letter-spacing: 1.2px; color: var(--muted); }
+  .field { display: flex; flex-direction: column; gap: 5px; }
+  .field label { display: flex; justify-content: space-between; font-size: 12px; color: var(--text-2); }
+  .field label span { font-family: var(--mono); color: var(--green-hi); }
+  input[type="range"] { accent-color: var(--green); width: 100%; }
+  .text-input, .select-input {
+    width: 100%; background: var(--panel); color: var(--text);
+    border: 1px solid var(--border); border-radius: 9px; padding: 8px 11px; font-size: 13px;
+    font-family: var(--sans); outline: none;
+  }
+  .text-input:focus, .select-input:focus { border-color: var(--green); }
+
+  /* ===== HF MODEL LIBRARY & OTHER SCROLL VIEWS ===== */
+  .page-scroll { flex: 1; overflow-y: auto; padding: 22px 26px 40px; width: 100%; }
+  .page-max { max-width: 1180px; margin: 0 auto; display: flex; flex-direction: column; gap: 18px; }
+  .page-header { display: flex; align-items: flex-end; justify-content: space-between; gap: 14px; flex-wrap: wrap; }
+  .page-header h2 { margin: 0; font-size: 20px; font-weight: 800; }
+  .page-header p { margin: 4px 0 0; color: var(--muted); font-size: 13px; }
+
+  .search-bar { display: flex; gap: 10px; }
+  .search-bar input { flex: 1; padding: 11px 15px; font-size: 14px; border-radius: 11px; }
+  .pill-row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  .filter-pill {
+    padding: 6px 12px; border-radius: 99px; font-size: 12.5px; font-weight: 600;
+    background: var(--panel); border: 1px solid var(--border); color: var(--text-2);
+    cursor: pointer; transition: all .12s;
+  }
+  .filter-pill:hover { border-color: var(--border-hi); color: var(--text); }
+  .filter-pill.active { background: var(--green-dim); border-color: var(--green); color: var(--green-hi); }
+  .quick-chip {
+    padding: 4px 10px; border-radius: 7px; font-size: 11.5px; font-family: var(--mono);
+    background: var(--panel-2); border: 1px solid var(--border); color: var(--muted); cursor: pointer;
+  }
+  .quick-chip:hover { color: var(--text); border-color: var(--amber); }
+
+  .cards-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); gap: 14px; }
+  .model-card {
+    background: var(--panel); border: 1px solid var(--border); border-radius: 14px;
+    padding: 15px 16px; display: flex; flex-direction: column; gap: 10px;
+    transition: border-color .15s, transform .12s;
+  }
+  .model-card:hover { border-color: var(--green); transform: translateY(-1px); }
+  .model-card-top { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; }
+  .model-author { font-size: 11.5px; color: var(--muted); font-family: var(--mono); }
+  .model-title { font-size: 15px; font-weight: 700; color: var(--text); margin-top: 2px; word-break: break-word; }
+  .model-stats { display: flex; gap: 12px; font-size: 11.5px; color: var(--muted); font-family: var(--mono); }
+  .tag-wrap { display: flex; flex-wrap: wrap; gap: 5px; }
+  .model-card-actions { margin-top: auto; padding-top: 6px; display: flex; gap: 8px; align-items: center; }
+
+  /* Download Queue Banner */
+  .dl-panel {
+    background: #10161e; border: 1px solid rgba(118,185,0,0.35); border-radius: 12px;
+    padding: 12px 14px; display: flex; flex-direction: column; gap: 10px;
+  }
+  .dl-item { display: flex; flex-direction: column; gap: 5px; }
+  .dl-item-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; font-size: 12.5px; }
+  .progress { height: 7px; border-radius: 99px; background: #1e2636; overflow: hidden; }
+  .progress > div { height: 100%; background: linear-gradient(90deg, var(--green), var(--amber)); transition: width .2s; }
+
+  /* Quant File Inspector Modal / Slide-over */
+  .modal-backdrop {
+    position: fixed; inset: 0; background: rgba(4,6,10,0.75); backdrop-filter: blur(6px);
+    display: none; align-items: center; justify-content: center; z-index: 100; padding: 24px;
+  }
+  .modal-backdrop.open { display: flex; }
+  .modal {
+    background: var(--bg-elev); border: 1px solid var(--border-hi); border-radius: 16px;
+    width: min(860px, 100%); max-height: 84vh; display: flex; flex-direction: column; overflow: hidden;
+    box-shadow: 0 24px 70px rgba(0,0,0,0.65);
+  }
+  .modal-head {
+    padding: 16px 20px; border-bottom: 1px solid var(--border);
+    display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  }
+  .modal-body { padding: 16px 20px; overflow-y: auto; flex: 1; }
+  .file-table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+  .file-table th, .file-table td { padding: 10px 8px; border-bottom: 1px solid #1c2433; text-align: left; }
+  .file-table th { color: var(--muted); font-weight: 600; font-size: 11.5px; text-transform: uppercase; letter-spacing: 0.8px; }
+  .fit-vram_native { color: var(--green-hi); }
+  .fit-s3fifo_fast { color: #fbbf24; }
+  .fit-direct_nvme { color: #38bdf8; }
+
+  /* Blackwell Lab Cards */
+  .card { background: var(--panel); border: 1px solid var(--border); border-radius: 14px; padding: 16px 18px; }
+  .card h3 { margin: 0 0 12px; font-size: 13px; text-transform: uppercase; letter-spacing: 1px; color: var(--muted); }
+  .tier-stack { display: flex; height: 26px; border-radius: 8px; overflow: hidden; border: 1px solid var(--border-hi); margin: 10px 0 12px; }
+  .tier-vram { background: linear-gradient(90deg, #5c9900, #84cc16); }
+  .tier-ram { background: linear-gradient(90deg, #d97706, #f59e0b); }
+  .tier-nvme { background: linear-gradient(90deg, #0284c7, #38bdf8); }
+  .bench-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 12px; }
+  .kpi { background: var(--panel-2); border: 1px solid var(--border); border-radius: 11px; padding: 14px; }
+  .kpi-label { font-size: 11px; text-transform: uppercase; letter-spacing: 1px; color: var(--muted); }
+  .kpi-val { font-size: 24px; font-weight: 800; font-family: var(--mono); margin-top: 4px; color: var(--green-hi); }
+  .kpi-sub { font-size: 11.5px; color: var(--muted); margin-top: 3px; }
+  .code-block {
+    background: #07090d; border: 1px solid var(--border); border-radius: 10px;
+    padding: 12px 14px; font-family: var(--mono); font-size: 12px; color: #cbd5e1;
+    white-space: pre-wrap; overflow-x: auto; position: relative;
+  }
+
+  /* Toast */
+  .toast {
+    position: fixed; bottom: 20px; right: 22px; z-index: 200;
+    background: #141c27; border: 1px solid var(--green); color: var(--text);
+    padding: 10px 15px; border-radius: 10px; font-size: 13px;
+    box-shadow: 0 12px 32px rgba(0,0,0,0.5); display: none;
+  }
+  .toast.show { display: block; }
 </style>
 </head>
 <body>
-<header>
-  <div class="brand">
-    <img src="/assets/logo.svg" alt="Gravel" />
-    <div>
-      <h1>GRAVEL ENGINE</h1>
-      <div style="font-size:11px;color:var(--muted);letter-spacing:1.4px">BLACKWELL MOE · STRICT LOW-RAM · APACHE 2.0</div>
+<div class="app">
+  <!-- LEFT SIDEBAR -->
+  <aside class="sidebar">
+    <div class="brand-row">
+      <img src="/assets/logo.jpg" alt="Gravel" />
+      <div>
+        <div class="brand-title">GRAVEL</div>
+        <div class="brand-sub">BLACKWELL DESKTOP</div>
+      </div>
+      <span id="sb-arch" class="sm-pill">SM_120</span>
     </div>
+
+    <div class="new-chat-wrap">
+      <button class="btn-primary" onclick="newChat()">+ New Chat</button>
+    </div>
+
+    <nav class="nav-group">
+      <div class="nav-item active" data-view="chat" onclick="switchView('chat')">
+        <span>💬</span><span>Chat Studio</span>
+      </div>
+      <div class="nav-item" data-view="hf" onclick="switchView('hf')">
+        <span>🤗</span><span>HF Model Library</span>
+        <span id="nav-dl-badge" class="count" style="display:none">0</span>
+      </div>
+      <div class="nav-item" data-view="local" onclick="switchView('local')">
+        <span>💾</span><span>My Models</span>
+        <span id="nav-local-count" class="count">0</span>
+      </div>
+      <div class="nav-item" data-view="lab" onclick="switchView('lab')">
+        <span>⚡</span><span>Blackwell Lab</span>
+      </div>
+      <div class="nav-item" data-view="settings" onclick="switchView('settings')">
+        <span>⚙️</span><span>Settings &amp; API</span>
+      </div>
+    </nav>
+
+    <div class="section-label">
+      <span>Recent Chats</span>
+      <span style="cursor:pointer;color:var(--muted)" onclick="clearAllChats()" title="Clear history">Clear</span>
+    </div>
+    <div id="chat-sessions" class="chat-sessions"></div>
+
+    <div class="hw-footer">
+      <div>
+        <div class="hw-row"><span id="hw-gpu-name">Blackwell GPU</span><strong id="hw-vram-txt">—</strong></div>
+        <div class="mini-bar"><div id="hw-vram-bar" class="vram" style="width:12%"></div></div>
+      </div>
+      <div>
+        <div class="hw-row"><span>RAM Hard Cap</span><strong id="hw-ram-txt">2.0 GiB</strong></div>
+        <div class="mini-bar"><div id="hw-ram-bar" class="ram" style="width:5%"></div></div>
+      </div>
+      <div class="hw-row">
+        <span>S3-FIFO Hit: <strong id="hw-hit-txt">100%</strong></span>
+        <span style="color:var(--green-hi)">Direct-NVMe</span>
+      </div>
+    </div>
+  </aside>
+
+  <!-- RIGHT WORKSPACE -->
+  <div class="main-col">
+    <header class="topbar">
+      <div class="model-pill" onclick="switchView('local')" title="Switch or load a local model">
+        <span id="top-dot" class="dot"></span>
+        <span id="top-model-name" class="model-pill-name">No model loaded — Pick from HF Library or My Models</span>
+        <span id="top-model-tag" class="tag" style="display:none"></span>
+        <span id="top-uncensored-tag" class="tag purple" style="display:none">UNCENSORED</span>
+      </div>
+      <button id="btn-unload" class="btn-danger" style="display:none" onclick="unloadModel()">Unload</button>
+
+      <div class="topbar-right">
+        <span class="tag green">OpenAI + Anthropic API :LIVE</span>
+        <button class="btn-secondary" onclick="toggleParamDrawer()">🎛️ Parameters</button>
+      </div>
+    </header>
+
+    <!-- VIEW 1: CHAT STUDIO -->
+    <section id="view-chat" class="view active">
+      <div class="chat-layout">
+        <div class="chat-center">
+          <div id="chat-scroll" class="chat-scroll">
+            <div id="chat-inner" class="chat-inner"></div>
+          </div>
+          <div class="composer-wrap">
+            <div class="composer">
+              <textarea id="chat-input" rows="1" placeholder="Message Gravel Engine (Enter to send, Shift+Enter for newline)..." onkeydown="onComposerKey(event)" oninput="autoGrow(this)"></textarea>
+              <button class="btn-primary" style="width:auto;padding:8px 16px" onclick="sendMessage()">Send ↑</button>
+            </div>
+          </div>
+        </div>
+
+        <aside id="param-drawer" class="param-drawer">
+          <h3>Inference Controls</h3>
+          <div class="field">
+            <label>System Prompt</label>
+            <textarea id="p-system" class="text-input" rows="4" placeholder="Optional system instructions (leave blank for unrestricted / raw model behavior)..."></textarea>
+          </div>
+          <div class="field">
+            <label>Temperature <span id="v-temp">0.70</span></label>
+            <input id="p-temp" type="range" min="0" max="2" step="0.05" value="0.7" oninput="document.getElementById('v-temp').textContent=(+this.value).toFixed(2)" />
+          </div>
+          <div class="field">
+            <label>Top-P <span id="v-topp">0.95</span></label>
+            <input id="p-topp" type="range" min="0.1" max="1" step="0.01" value="0.95" oninput="document.getElementById('v-topp').textContent=(+this.value).toFixed(2)" />
+          </div>
+          <div class="field">
+            <label>Min-P (MoE Stability) <span id="v-minp">0.05</span></label>
+            <input id="p-minp" type="range" min="0" max="0.5" step="0.01" value="0.05" oninput="document.getElementById('v-minp').textContent=(+this.value).toFixed(2)" />
+          </div>
+          <div class="field">
+            <label>Top-K <span id="v-topk">40</span></label>
+            <input id="p-topk" type="range" min="1" max="128" step="1" value="40" oninput="document.getElementById('v-topk').textContent=this.value" />
+          </div>
+          <div class="field">
+            <label>Max Tokens <span id="v-maxtok">512</span></label>
+            <input id="p-maxtok" type="range" min="32" max="4096" step="32" value="512" oninput="document.getElementById('v-maxtok').textContent=this.value" />
+          </div>
+          <div class="field">
+            <label>Repeat Penalty <span id="v-rep">1.08</span></label>
+            <input id="p-rep" type="range" min="1.0" max="1.4" step="0.01" value="1.08" oninput="document.getElementById('v-rep').textContent=(+this.value).toFixed(2)" />
+          </div>
+          <label style="display:flex;align-items:center;gap:8px;font-size:12.5px;color:var(--text-2);cursor:pointer">
+            <input id="p-stream" type="checkbox" checked /> Live Token Streaming (SSE)
+          </label>
+        </aside>
+      </div>
+    </section>
+
+    <!-- VIEW 2: HUGGING FACE MODEL LIBRARY -->
+    <section id="view-hf" class="view">
+      <div class="page-scroll">
+        <div class="page-max">
+          <div class="page-header">
+            <div>
+              <h2>🤗 Hugging Face Model Library</h2>
+              <p>Search, inspect quantizations with live Blackwell VRAM/RAM fit ratings, and pull any official or uncensored/abliterated GGUF straight into Gravel.</p>
+            </div>
+            <button class="btn-secondary" onclick="openRepoPrompt()">+ Open Custom HF Repo ID</button>
+          </div>
+
+          <div class="search-bar">
+            <input id="hf-search-input" class="text-input" placeholder="Search Hugging Face (e.g. Inkling 2 Mini, Flint 1.1, Qwen4 35B A3B, Gemma 4 26B, abliterated, Heretic)..." onkeydown="if(event.key==='Enter')runHfSearch()" />
+            <button class="btn-primary" style="width:auto;padding:0 22px" onclick="runHfSearch()">Search HF</button>
+          </div>
+
+          <div class="pill-row">
+            <button class="filter-pill active" data-cat="featured" onclick="selectHfCategory('featured')">✨ Featured Blackwell MoEs</button>
+            <button class="filter-pill" data-cat="uncensored" onclick="selectHfCategory('uncensored')">🔓 Uncensored / Abliterated</button>
+            <button class="filter-pill" data-cat="unsloth" onclick="selectHfCategory('unsloth')">🦥 Unsloth Dynamic GGUFs</button>
+            <button class="filter-pill" data-cat="nvfp4" onclick="selectHfCategory('nvfp4')">⚡ NVFP4 / MXFP8</button>
+            <button class="filter-pill" data-cat="all" onclick="selectHfCategory('all')">📦 All GGUF</button>
+          </div>
+
+          <div class="pill-row">
+            <span style="font-size:11.5px;color:var(--muted)">Quick Search:</span>
+            <span class="quick-chip" onclick="quickHf('Inkling-2-Mini')">Inkling 2 Mini</span>
+            <span class="quick-chip" onclick="quickHf('Flint 1.1')">Flint 1.1</span>
+            <span class="quick-chip" onclick="quickHf('Qwen4-35B-A3B')">Qwen4 35B A3B</span>
+            <span class="quick-chip" onclick="quickHf('gemma-4-26B-A4B')">Gemma 4 26B A4B</span>
+            <span class="quick-chip" onclick="quickHf('Qwen3.5-35B-A3B abliterated')">Qwen 35B Abliterated</span>
+            <span class="quick-chip" onclick="quickHf('gemma-4 abliterated')">Gemma 4 Abliterated</span>
+          </div>
+
+          <div id="dl-panel" class="dl-panel" style="display:none">
+            <div style="display:flex;justify-content:space-between;align-items:center">
+              <strong style="font-size:13px">⬇️ Active &amp; Recent Hugging Face Downloads</strong>
+              <span style="font-size:11.5px;color:var(--muted)" id="dl-dest-hint"></span>
+            </div>
+            <div id="dl-list" style="display:flex;flex-direction:column;gap:10px"></div>
+          </div>
+
+          <div id="hf-status" style="font-size:12.5px;color:var(--muted)"></div>
+          <div id="hf-grid" class="cards-grid"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- VIEW 3: MY MODELS (AUTO-DISCOVERED LOCAL LIBRARY) -->
+    <section id="view-local" class="view">
+      <div class="page-scroll">
+        <div class="page-max">
+          <div class="page-header">
+            <div>
+              <h2>💾 My Local Models</h2>
+              <p>Automatically discovers GGUF models across Gravel Library, Hugging Face Hub Cache (<code>~/.cache/huggingface/hub</code>), LM Studio, Strata, and custom folders.</p>
+            </div>
+            <div style="display:flex;gap:8px;align-items:center">
+              <label style="font-size:12px;color:var(--muted)">RAM Cap (GiB):
+                <input id="load-ram-cap" type="number" class="text-input" value="2.0" step="0.5" min="0.5" max="32" style="width:74px;display:inline-block;margin-left:4px" />
+              </label>
+              <label style="font-size:12px;color:var(--muted)">Context:
+                <input id="load-ctx" type="number" class="text-input" value="16384" step="4096" min="2048" style="width:94px;display:inline-block;margin-left:4px" />
+              </label>
+              <button class="btn-secondary" onclick="refreshLocalModels()">↻ Rescan Disk</button>
+            </div>
+          </div>
+          <div id="local-grid" class="cards-grid"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- VIEW 4: BLACKWELL LAB -->
+    <section id="view-lab" class="view">
+      <div class="page-scroll">
+        <div class="page-max">
+          <div class="page-header">
+            <div>
+              <h2>⚡ Blackwell Lab — 3-Tier Placement &amp; Live GPU Benchmark</h2>
+              <p>Simulate VRAM S3-FIFO expert coverage, hard-capped Host RAM, and Direct-NVMe cold streaming, or benchmark your GPU live.</p>
+            </div>
+            <button id="btn-run-bench" class="btn-primary" style="width:auto" onclick="runLiveBench()">▶ Run Live Blackwell GPU Benchmark</button>
+          </div>
+
+          <div id="bench-results" class="bench-grid">
+            <div class="kpi"><div class="kpi-label">GDDR7 Bandwidth</div><div class="kpi-val" id="b-gddr">—</div><div class="kpi-sub">Float4 device-to-device copy</div></div>
+            <div class="kpi"><div class="kpi-label">Async PCIe H2D DMA</div><div class="kpi-val" id="b-pcie">—</div><div class="kpi-sub">Pinned staging ring transfer</div></div>
+            <div class="kpi"><div class="kpi-label">NVFP4 MoE GEMV</div><div class="kpi-val" id="b-nvfp4">—</div><div class="kpi-sub">2048×2048 E2M1 + FP8 scale</div></div>
+            <div class="kpi"><div class="kpi-label">Active Silicon</div><div class="kpi-val" id="b-arch" style="font-size:18px">—</div><div class="kpi-sub" id="b-gpu-sub">Click Run Benchmark</div></div>
+          </div>
+
+          <div class="card">
+            <h3>3-Tier Blackwell Memory Planner (Official &amp; Uncensored MoEs)</h3>
+            <div style="display:flex;gap:10px;flex-wrap:wrap;margin-bottom:12px">
+              <select id="lab-model" class="select-input" style="width:320px" onchange="refreshLabPlan()">
+                <option value="inkling-2-mini">Inkling 2 Mini (26.4B Looped · A4.4B)</option>
+                <option value="flint-1.1">Flint 1.1 (39.8B Agentic · A2.5B)</option>
+                <option value="qwen4-35b-a3b">Qwen4-35B-A3B (35B + 20.5B Engram)</option>
+                <option value="gemma4-26b-a4b">Gemma 4 26B A4B (26B Hybrid · A4B)</option>
+              </select>
+              <input id="lab-ctx" type="number" class="text-input" value="32768" step="4096" style="width:120px" onchange="refreshLabPlan()" />
+              <input id="lab-ram" type="number" class="text-input" value="2.0" step="0.5" style="width:96px" onchange="refreshLabPlan()" />
+              <button class="btn-secondary" onclick="refreshLabPlan()">Update Plan</button>
+            </div>
+            <div class="tier-stack">
+              <div id="seg-vram" class="tier-vram" style="width:65%"></div>
+              <div id="seg-ram" class="tier-ram" style="width:15%"></div>
+              <div id="seg-nvme" class="tier-nvme" style="width:20%"></div>
+            </div>
+            <div style="display:flex;gap:16px;font-size:12px;color:var(--muted);margin-bottom:14px">
+              <span>🟢 Tier 0: Blackwell GDDR7 VRAM</span>
+              <span>🟠 Tier 1: Hard-Capped Host RAM</span>
+              <span>🔵 Tier 2: Direct-NVMe Unbuffered</span>
+            </div>
+            <table class="file-table"><tbody id="lab-plan-rows"></tbody></table>
+            <div id="lab-plan-notes" style="margin-top:12px;font-size:12.5px;color:var(--muted);line-height:1.6"></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- VIEW 5: SETTINGS & API -->
+    <section id="view-settings" class="view">
+      <div class="page-scroll">
+        <div class="page-max" style="max-width:860px">
+          <div class="page-header">
+            <div>
+              <h2>⚙️ Desktop Settings &amp; Coding Agent Integrations</h2>
+              <p>Persisted locally at <code>~/.gravel/settings.json</code>. Zero telemetry, 100% offline-capable.</p>
+            </div>
+            <button class="btn-primary" style="width:auto" onclick="saveSettings()">Save Settings</button>
+          </div>
+
+          <div class="card" style="display:flex;flex-direction:column;gap:14px">
+            <h3>Hugging Face &amp; Low-RAM Engine Defaults</h3>
+            <div class="field">
+              <label>Hugging Face Access Token (Optional — needed only for gated repos like official Gemma 4)</label>
+              <input id="s-hf-token" type="password" class="text-input" placeholder="hf_..." />
+            </div>
+            <div class="field">
+              <label>Models Download Directory</label>
+              <input id="s-models-dir" type="text" class="text-input" />
+            </div>
+            <div class="field">
+              <label>Extra Local Model Scan Directories (comma-separated paths)</label>
+              <input id="s-extra-dirs" type="text" class="text-input" placeholder="D:\AI\Models, C:\Users\You\Downloads" />
+            </div>
+            <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px">
+              <div class="field">
+                <label>Default Host RAM Hard Cap (GiB)</label>
+                <input id="s-ram-cap" type="number" step="0.5" min="0.5" max="32" class="text-input" />
+              </div>
+              <div class="field">
+                <label>Default Context Window</label>
+                <input id="s-ctx" type="number" step="4096" min="2048" class="text-input" />
+              </div>
+            </div>
+            <div style="display:flex;gap:20px">
+              <label style="display:flex;align-items:center;gap:7px;font-size:13px"><input id="s-direct" type="checkbox" /> Unbuffered Direct-NVMe (bypass OS page cache)</label>
+              <label style="display:flex;align-items:center;gap:7px;font-size:13px"><input id="s-gpu" type="checkbox" /> Enable Blackwell CUDA PTX GPU</label>
+            </div>
+          </div>
+
+          <div class="card" style="display:flex;flex-direction:column;gap:12px">
+            <h3>Drop-In Coding Agent &amp; SDK Endpoints</h3>
+            <div class="code-block"># Claude Code / Anthropic-compatible clients
+ANTHROPIC_BASE_URL=http://127.0.0.1:11435
+ANTHROPIC_API_KEY=gravel-local
+
+# OpenAI SDK / OpenCode / Cline / Continue / Cursor
+OPENAI_BASE_URL=http://127.0.0.1:11435/v1
+OPENAI_API_KEY=gravel-local</div>
+          </div>
+        </div>
+      </div>
+    </section>
   </div>
-  <div style="display:flex;gap:8px;align-items:center">
-    <span id="gpu-badge" class="badge">PROBING GPU...</span>
-    <span class="badge amber">DIRECT-NVME · RAM-CAPPED</span>
+</div>
+
+<!-- QUANTIZATION & FILE PICKER MODAL -->
+<div id="hf-modal" class="modal-backdrop" onclick="if(event.target===this)closeHfModal()">
+  <div class="modal">
+    <div class="modal-head">
+      <div>
+        <div style="font-size:11px;color:var(--muted);font-family:var(--mono)">HUGGING FACE REPOSITORY QUANTIZATIONS</div>
+        <div id="modal-repo-title" style="font-size:16px;font-weight:800;margin-top:2px">—</div>
+      </div>
+      <div style="display:flex;gap:8px;align-items:center">
+        <a id="modal-hf-link" href="#" target="_blank" class="btn-secondary" style="text-decoration:none">Open on HF ↗</a>
+        <button class="btn-secondary" onclick="closeHfModal()">✕ Close</button>
+      </div>
+    </div>
+    <div id="modal-body" class="modal-body">Loading files from Hugging Face...</div>
   </div>
-</header>
+</div>
 
-<main>
-  <section class="grid-4">
-    <div class="card">
-      <h2>Blackwell GPU (Tier 0)</h2>
-      <div class="metric" id="m-gpu">—</div>
-      <div class="sub" id="m-gpu-sub">VRAM / Architecture</div>
-      <div class="bar"><div id="bar-vram" style="width:0%"></div></div>
-    </div>
-    <div class="card">
-      <h2>Host RAM Hard Cap (Tier 1)</h2>
-      <div class="metric" id="m-ram">—</div>
-      <div class="sub" id="m-ram-sub">OS Page-Cache Bypassed</div>
-      <div class="bar"><div id="bar-ram" style="width:0%"></div></div>
-    </div>
-    <div class="card">
-      <h2>S3-FIFO Expert Hit Rate</h2>
-      <div class="metric" id="m-hit">—</div>
-      <div class="sub" id="m-hit-sub">VRAM / RAM / NVMe fetches</div>
-    </div>
-    <div class="card">
-      <h2>Active Model</h2>
-      <div class="metric" id="m-model" style="font-size:16px">—</div>
-      <div class="sub" id="m-model-sub">OpenAI + Anthropic endpoints live</div>
-    </div>
-  </section>
-
-  <section class="split">
-    <div class="card">
-      <h2>Blackwell 3-Tier Placement Planner (Official & Uncensored MoEs)</h2>
-      <div class="controls">
-        <select id="plan-model">
-          <option value="inkling-2-mini">Inkling 2 Mini (26.4B Looped · A4.4B)</option>
-          <option value="flint-1.1">Flint 1.1 (39.8B Agentic · A2.5B)</option>
-          <option value="qwen4-35b-a3b">Qwen4-35B-A3B (35B + 20.5B Engram)</option>
-          <option value="gemma4-26b-a4b">Gemma 4 26B A4B (26B Hybrid · A4B)</option>
-        </select>
-        <input id="plan-ctx" type="number" value="32768" min="2048" step="4096" style="width:110px" title="Context tokens" />
-        <input id="plan-ram" type="number" value="2.0" min="0.5" max="32" step="0.5" style="width:92px" title="RAM Cap GiB" />
-        <button onclick="refreshPlan()">Compute Plan</button>
-      </div>
-      <table>
-        <tbody id="plan-table"></tbody>
-      </table>
-      <div id="plan-notes" class="sub" style="margin-top:12px;line-height:1.55"></div>
-    </div>
-
-    <div class="card">
-      <h2>Local Chat & Agent Playground</h2>
-      <div id="chat-log" class="chat-log">
-        <div class="msg assistant">Gravel Engine online. Connect OpenAI clients to <code>/v1/chat/completions</code> or Claude Code / Anthropic clients to <code>/v1/messages</code>.</div>
-      </div>
-      <div style="display:flex;gap:8px">
-        <input id="chat-input" style="flex:1" placeholder="Send a prompt to the active local model..." onkeydown="if(event.key==='Enter')sendChat()" />
-        <button onclick="sendChat()">Send</button>
-      </div>
-      <div style="margin-top:14px">
-        <h2>Drop-in Agent Endpoints</h2>
-        <div class="code">OPENAI_BASE_URL=http://127.0.0.1:11435/v1
-ANTHROPIC_BASE_URL=http://127.0.0.1:11435</div>
-      </div>
-    </div>
-  </section>
-</main>
+<div id="toast" class="toast"></div>
 
 <script>
-const gi = b => (b / (1024**3)).toFixed(2) + ' GiB';
+const gi = b => (b / (1024 ** 3)).toFixed(2) + ' GiB';
+const mi = b => (b / (1024 ** 2)).toFixed(1) + ' MiB';
+const fmtNum = n => n >= 1e6 ? (n/1e6).toFixed(1)+'M' : n >= 1e3 ? (n/1e3).toFixed(1)+'K' : String(n);
+const esc = s => String(s || '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
 
-async function refreshStatus() {
-  const res = await fetch('/api/status');
-  const s = await res.json();
-  document.getElementById('gpu-badge').textContent = s.gpu ? `${s.gpu.name} (${s.gpu.sm_arch})` : 'CPU FALLBACK';
-  document.getElementById('m-gpu').textContent = s.gpu ? gi(s.gpu.vram_bytes) : 'CPU Mode';
-  document.getElementById('m-gpu-sub').textContent = s.gpu
-    ? `${s.gpu.sm_count} SMs · ${s.gpu.mem_bandwidth_gbps.toFixed(0)} GB/s GDDR · NVFP4: ${s.gpu.native_nvfp4 ? 'ON' : 'EMU'}`
-    : 'No NVIDIA driver detected';
-  if (s.gpu && s.gpu.vram_bytes > 0) {
-    const usedPct = Math.min(100, Math.max(4, ((s.gpu.vram_bytes - s.gpu.free_vram_bytes) / s.gpu.vram_bytes) * 100));
-    document.getElementById('bar-vram').style.width = usedPct.toFixed(1) + '%';
+let currentView = 'chat';
+let hfCategory = 'featured';
+let sessions = JSON.parse(localStorage.getItem('gravel_chats_v1') || '[]');
+let activeSessionId = null;
+let loadedModelName = null;
+
+function toast(msg) {
+  const el = document.getElementById('toast');
+  el.textContent = msg;
+  el.classList.add('show');
+  clearTimeout(el._t);
+  el._t = setTimeout(() => el.classList.remove('show'), 3600);
+}
+
+function switchView(v) {
+  currentView = v;
+  document.querySelectorAll('.view').forEach(el => el.classList.remove('active'));
+  document.getElementById('view-' + v).classList.add('active');
+  document.querySelectorAll('.nav-item').forEach(el => el.classList.toggle('active', el.dataset.view === v));
+  if (v === 'hf' && !document.getElementById('hf-grid').children.length) runHfSearch();
+  if (v === 'local') refreshLocalModels();
+  if (v === 'lab') refreshLabPlan();
+  if (v === 'settings') loadSettings();
+}
+
+function toggleParamDrawer() {
+  document.getElementById('param-drawer').classList.toggle('hidden');
+}
+
+/* ===== CHAT SESSIONS ===== */
+function saveSessions() { localStorage.setItem('gravel_chats_v1', JSON.stringify(sessions)); }
+
+function newChat() {
+  const id = 'chat_' + Date.now();
+  sessions.unshift({ id, title: 'New Conversation', messages: [] });
+  activeSessionId = id;
+  saveSessions();
+  renderSessions();
+  renderChat();
+  switchView('chat');
+}
+
+function getActiveSession() {
+  let s = sessions.find(x => x.id === activeSessionId);
+  if (!s) {
+    if (!sessions.length) {
+      s = { id: 'chat_' + Date.now(), title: 'New Conversation', messages: [] };
+      sessions.push(s);
+    } else {
+      s = sessions[0];
+    }
+    activeSessionId = s.id;
+    saveSessions();
   }
-  document.getElementById('m-ram').textContent = gi(s.ram_cap_bytes) + ' cap';
-  document.getElementById('m-ram-sub').textContent = `Host total: ${gi(s.host.total_ram_bytes)} · Used by Gravel: ${gi(s.cache.ram_used_bytes)}`;
-  const ramPct = s.ram_cap_bytes > 0 ? Math.min(100, (s.cache.ram_used_bytes / s.ram_cap_bytes) * 100) : 0;
-  document.getElementById('bar-ram').style.width = Math.max(3, ramPct).toFixed(1) + '%';
-  const totalLookups = s.cache.vram_hits + s.cache.ram_hits + s.cache.nvme_fetches;
-  const hitPct = totalLookups > 0 ? ((s.cache.vram_hits / totalLookups) * 100).toFixed(1) + '%' : '100.0%';
-  document.getElementById('m-hit').textContent = hitPct;
-  document.getElementById('m-hit-sub').textContent = `VRAM ${s.cache.vram_hits} · RAM ${s.cache.ram_hits} · NVMe ${s.cache.nvme_fetches}`;
-  document.getElementById('m-model').textContent = s.loaded_model || 'Planner / Standby Mode';
-  document.getElementById('m-model-sub').textContent = s.loaded_model
-    ? `${s.loaded_family} · Direct-IO: ${s.direct_io ? 'ON' : 'FALLBACK'}`
-    : 'Pass --model <file.gguf> to serve live weights';
+  return s;
 }
 
-async function refreshPlan() {
-  const m = document.getElementById('plan-model').value;
-  const ctx = document.getElementById('plan-ctx').value;
-  const ram = document.getElementById('plan-ram').value;
-  const res = await fetch(`/api/plan?model=${encodeURIComponent(m)}&ctx=${ctx}&ram_cap_gb=${ram}`);
-  const p = await res.json();
-  const rows = [
-    ['Target GPU / Quant', `${p.gpu_name} (${p.sm_arch}) · ${p.quant} + ${p.kv_dtype} KV`],
-    ['Tier 0 · VRAM Resident + KV', `${gi(p.vram_always_resident_bytes)} weights + ${gi(p.vram_kv_cache_bytes)} KV (${p.context_length.toLocaleString()} ctx)`],
-    ['Tier 0 · S3-FIFO Expert Cache', `${gi(p.vram_expert_cache_bytes)} (${p.vram_cached_expert_slots}/${p.total_expert_slots} slots · ${p.vram_expert_coverage_pct.toFixed(1)}%)`],
-    ['Tier 1 · Host RAM Hard Cap', `${gi(p.ram_cap_bytes)} total (${gi(p.ram_pinned_ring_bytes)} pinned DMA ring + ${gi(p.ram_warm_expert_bytes)} warm)`],
-    ['Tier 2 · Direct-NVMe Cold', `${gi(p.nvme_cold_expert_bytes)} experts + ${gi(p.nvme_engram_streamed_bytes)} Engram PLE`],
-    ['Projected Hit Rate / Decode', `${(p.expected_vram_hit_rate*100).toFixed(1)}% VRAM hit · ~${p.estimated_decode_tok_s.toFixed(1)} tok/s decode`],
-  ];
-  document.getElementById('plan-table').innerHTML = rows.map(([k,v]) => `<tr><th>${k}</th><td>${v}</td></tr>`).join('');
-  document.getElementById('plan-notes').innerHTML = p.notes.map(n => `• ${n}`).join('<br/>');
+function deleteSession(id, ev) {
+  ev.stopPropagation();
+  sessions = sessions.filter(x => x.id !== id);
+  if (activeSessionId === id) activeSessionId = sessions[0]?.id || null;
+  saveSessions();
+  renderSessions();
+  renderChat();
 }
 
-async function sendChat() {
+function clearAllChats() {
+  sessions = [];
+  activeSessionId = null;
+  newChat();
+}
+
+function renderSessions() {
+  const el = document.getElementById('chat-sessions');
+  el.innerHTML = sessions.map(s => `
+    <div class="session-row ${s.id === activeSessionId ? 'active' : ''}" onclick="activeSessionId='${s.id}';renderSessions();renderChat();switchView('chat')">
+      <span>💬</span>
+      <span class="session-title">${esc(s.title)}</span>
+      <button class="session-del" onclick="deleteSession('${s.id}', event)">×</button>
+    </div>
+  `).join('');
+}
+
+function renderMarkdown(text) {
+  let raw = text || '';
+  let thinkHtml = '';
+  const thinkMatch = raw.match(/<(?:think|\|thought\|)>([\s\S]*?)<\/(?:think|\|thought\|)>/);
+  if (thinkMatch) {
+    thinkHtml = `<details class="think-box" open><summary>💭 Reasoning Trace</summary><div style="margin-top:6px;white-space:pre-wrap">${esc(thinkMatch[1].trim())}</div></details>`;
+    raw = raw.replace(thinkMatch[0], '').trim();
+  }
+  let html = esc(raw);
+  html = html.replace(/```(\w*)\n([\s\S]*?)```/g, (_, lang, code) =>
+    `<pre><div style="display:flex;justify-content:space-between;margin-bottom:6px;font-size:10.5px;color:var(--muted)"><span>${lang || 'code'}</span><span style="cursor:pointer;color:var(--green-hi)" onclick="navigator.clipboard.writeText(this.parentElement.nextElementSibling.textContent);toast('Copied code')">Copy</span></div><code>${code}</code></pre>`
+  );
+  html = html.replace(/`([^`]+)`/g, '<code>$1</code>');
+  html = html.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+  html = html.replace(/\n/g, '<br/>');
+  return thinkHtml + html;
+}
+
+function renderChat() {
+  const s = getActiveSession();
+  const container = document.getElementById('chat-inner');
+  if (!s.messages.length) {
+    container.innerHTML = `
+      <div class="welcome">
+        <img src="/assets/logo.jpg" alt="Gravel" />
+        <h1>Gravel Desktop Studio</h1>
+        <p>Run <strong>Inkling 2 Mini</strong>, <strong>Flint 1.1</strong>, <strong>Qwen4-35B-A3B</strong>, and <strong>Gemma 4 26B A4B</strong> (official &amp; uncensored) at full Blackwell speed with a strict <strong>2 GiB Host RAM cap</strong>.</p>
+        <div class="starter-grid">
+          <div class="starter-card" onclick="useStarter('Write a high-performance Rust lock-free SPSC ring buffer with unit tests.')">
+            <strong>🦀 Rust Systems Coding</strong><span>Lock-free SPSC ring buffer for agentic coding</span>
+          </div>
+          <div class="starter-card" onclick="useStarter('Explain how Blackwell NVFP4 micro-scaling and S3-FIFO expert caching eliminate swap thrash on 16 GB RAM.')">
+            <strong>⚡ Blackwell MoE Architecture</strong><span>NVFP4 + S3-FIFO + Direct-NVMe breakdown</span>
+          </div>
+          <div class="starter-card" onclick="switchView('hf')">
+            <strong>🤗 Browse Hugging Face Library</strong><span>Search &amp; pull Unsloth, NVFP4, or uncensored GGUFs</span>
+          </div>
+          <div class="starter-card" onclick="switchView('lab')">
+            <strong>📊 Run RTX 50-Series Benchmark</strong><span>Measure live GDDR7 GB/s &amp; NVFP4 GEMV latency</span>
+          </div>
+        </div>
+      </div>`;
+    return;
+  }
+  container.innerHTML = s.messages.map(m => `
+    <div class="bubble-wrap ${m.role}">
+      <div class="bubble ${m.role}">${m.role === 'assistant' ? renderMarkdown(m.content) : esc(m.content)}</div>
+      ${m.meta ? `<div class="msg-meta">${esc(m.meta)}</div>` : ''}
+    </div>
+  `).join('');
+  const sc = document.getElementById('chat-scroll');
+  sc.scrollTop = sc.scrollHeight;
+}
+
+function useStarter(prompt) {
+  document.getElementById('chat-input').value = prompt;
+  sendMessage();
+}
+
+function autoGrow(el) {
+  el.style.height = 'auto';
+  el.style.height = Math.min(160, el.scrollHeight) + 'px';
+}
+
+function onComposerKey(ev) {
+  if (ev.key === 'Enter' && !ev.shiftKey) {
+    ev.preventDefault();
+    sendMessage();
+  }
+}
+
+async function sendMessage() {
   const inp = document.getElementById('chat-input');
   const text = inp.value.trim();
   if (!text) return;
   inp.value = '';
-  const log = document.getElementById('chat-log');
-  log.innerHTML += `<div class="msg user">${text.replace(/</g,'&lt;')}</div>`;
-  const res = await fetch('/v1/chat/completions', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ model: 'gravel-local', messages: [{ role: 'user', content: text }], max_tokens: 128 })
-  });
-  const data = await res.json();
-  const reply = data.choices?.[0]?.message?.content || data.error?.message || JSON.stringify(data);
-  log.innerHTML += `<div class="msg assistant">${reply.replace(/</g,'&lt;')}</div>`;
-  log.scrollTop = log.scrollHeight;
+  inp.style.height = 'auto';
+
+  const s = getActiveSession();
+  if (!s.messages.length) s.title = text.slice(0, 38);
+  s.messages.push({ role: 'user', content: text });
+  const assistantMsg = { role: 'assistant', content: 'Thinking...', meta: '' };
+  s.messages.push(assistantMsg);
+  saveSessions();
+  renderSessions();
+  renderChat();
+
+  const sysPrompt = document.getElementById('p-system').value.trim();
+  const payloadMsgs = [];
+  if (sysPrompt) payloadMsgs.push({ role: 'system', content: sysPrompt });
+  s.messages.slice(0, -1).forEach(m => payloadMsgs.push({ role: m.role, content: m.content }));
+
+  const useStream = document.getElementById('p-stream').checked;
+  const body = {
+    model: loadedModelName || 'gravel-local',
+    messages: payloadMsgs,
+    temperature: +document.getElementById('p-temp').value,
+    top_p: +document.getElementById('p-topp').value,
+    top_k: +document.getElementById('p-topk').value,
+    min_p: +document.getElementById('p-minp').value,
+    repeat_penalty: +document.getElementById('p-rep').value,
+    max_tokens: +document.getElementById('p-maxtok').value,
+    stream: useStream
+  };
+
+  try {
+    const res = await fetch('/v1/chat/completions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body)
+    });
+    if (!res.ok) {
+      const err = await res.json().catch(() => ({}));
+      assistantMsg.content = '⚠️ ' + (err.error?.message || `HTTP ${res.status}`);
+      renderChat();
+      return;
+    }
+    if (useStream && res.body) {
+      assistantMsg.content = '';
+      const reader = res.body.getReader();
+      const dec = new TextDecoder();
+      let buf = '';
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buf += dec.decode(value, { stream: true });
+        const lines = buf.split('\n');
+        buf = lines.pop();
+        for (const line of lines) {
+          if (!line.startsWith('data:')) continue;
+          const payload = line.slice(5).trim();
+          if (payload === '[DONE]') continue;
+          try {
+            const chunk = JSON.parse(payload);
+            const delta = chunk.choices?.[0]?.delta?.content;
+            if (delta) assistantMsg.content += delta;
+            if (chunk.gravel_metrics) {
+              const gm = chunk.gravel_metrics;
+              assistantMsg.meta = `${gm.decode_tok_s.toFixed(1)} tok/s · VRAM Hit ${(gm.vram_hit_rate*100).toFixed(1)}% · Host RAM ${mi(gm.ram_used_bytes)}`;
+            }
+          } catch {}
+        }
+        renderChat();
+      }
+    } else {
+      const data = await res.json();
+      const msg = data.choices?.[0]?.message;
+      assistantMsg.content = (msg?.reasoning_content ? `<think>${msg.reasoning_content}</think>\n` : '') + (msg?.content || '');
+      if (data.gravel_metrics) {
+        const gm = data.gravel_metrics;
+        assistantMsg.meta = `${gm.decode_tok_s.toFixed(1)} tok/s · VRAM Hit ${(gm.vram_hit_rate*100).toFixed(1)}% · Host RAM ${mi(gm.ram_used_bytes)}`;
+      }
+    }
+  } catch (e) {
+    assistantMsg.content = '⚠️ Request failed: ' + e.message;
+  }
+  saveSessions();
+  renderChat();
   refreshStatus();
 }
 
+/* ===== HUGGING FACE MODEL LIBRARY ===== */
+function selectHfCategory(cat) {
+  hfCategory = cat;
+  document.querySelectorAll('.filter-pill').forEach(b => b.classList.toggle('active', b.dataset.cat === cat));
+  runHfSearch();
+}
+
+function quickHf(q) {
+  document.getElementById('hf-search-input').value = q;
+  if (hfCategory === 'featured') {
+    hfCategory = 'all';
+    document.querySelectorAll('.filter-pill').forEach(b => b.classList.toggle('active', b.dataset.cat === 'all'));
+  }
+  runHfSearch();
+}
+
+async function runHfSearch() {
+  const q = document.getElementById('hf-search-input').value.trim();
+  const statusEl = document.getElementById('hf-status');
+  const grid = document.getElementById('hf-grid');
+  statusEl.textContent = 'Querying Hugging Face Hub...';
+  grid.innerHTML = '';
+
+  try {
+    const res = await fetch(`/api/hf/search?q=${encodeURIComponent(q)}&category=${encodeURIComponent(hfCategory)}&limit=24`);
+    const data = await res.json();
+    const models = data.models || [];
+    statusEl.textContent = data.error
+      ? `Offline fallback (${data.error}) — showing ${models.length} curated Blackwell MoEs`
+      : `Showing ${models.length} model(s) from ${data.source === 'curated_blackwell' ? 'Curated Blackwell Flagships (search anything for live HF Hub)' : 'Live Hugging Face Hub'}`;
+
+    grid.innerHTML = models.map(m => `
+      <div class="model-card">
+        <div class="model-card-top">
+          <div>
+            <div class="model-author">${esc(m.author)}</div>
+            <div class="model-title">${esc(m.name)}</div>
+          </div>
+          ${m.gated ? '<span class="tag amber">GATED</span>' : ''}
+        </div>
+        ${m.family_hint ? `<div style="font-size:12px;color:var(--green-hi);font-weight:600">${esc(m.family_hint)}</div>` : ''}
+        <div class="model-stats">
+          <span>⬇️ ${fmtNum(m.downloads)}</span>
+          <span>♥ ${fmtNum(m.likes)}</span>
+          ${m.last_modified ? `<span>${esc(m.last_modified.slice(0,10))}</span>` : ''}
+        </div>
+        <div class="tag-wrap">
+          ${m.is_unsloth ? '<span class="tag green">UNSLOTH</span>' : ''}
+          ${m.has_nvfp4 ? '<span class="tag cyan">NVFP4/FP8</span>' : ''}
+          ${m.is_moe ? '<span class="tag amber">MoE</span>' : ''}
+          ${m.is_uncensored ? '<span class="tag purple">UNCENSORED</span>' : ''}
+          ${(m.tags || []).slice(0, 3).map(t => `<span class="tag">${esc(t)}</span>`).join('')}
+        </div>
+        <div class="model-card-actions">
+          <button class="btn-primary" style="flex:1;padding:7px 10px;font-size:12.5px" onclick="openHfFiles('${esc(m.id)}')">Inspect Quants &amp; Pull →</button>
+        </div>
+      </div>
+    `).join('');
+  } catch (e) {
+    statusEl.textContent = 'Error querying HF: ' + e.message;
+  }
+}
+
+function openRepoPrompt() {
+  const repo = prompt('Enter any Hugging Face repo ID (e.g. unsloth/Inkling-2-Mini-GGUF or any uncensored/abliterated repo):');
+  if (repo && repo.trim()) openHfFiles(repo.trim());
+}
+
+async function openHfFiles(repo) {
+  document.getElementById('hf-modal').classList.add('open');
+  document.getElementById('modal-repo-title').textContent = repo;
+  document.getElementById('modal-hf-link').href = 'https://huggingface.co/' + repo;
+  const body = document.getElementById('modal-body');
+  body.innerHTML = '<div style="color:var(--muted);padding:16px">Fetching GGUF &amp; SafeTensors files from Hugging Face Hub...</div>';
+
+  try {
+    const res = await fetch(`/api/hf/files?repo=${encodeURIComponent(repo)}`);
+    const data = await res.json();
+    if (!res.ok) {
+      body.innerHTML = `<div style="color:var(--red);padding:12px">⚠️ ${esc(data.error || 'Failed to list files')}<br/><br/><span style="color:var(--muted)">If this is a gated repository (such as official Gemma 4), add your Hugging Face token in Settings &amp; API.</span></div>`;
+      return;
+    }
+    const files = data.files || [];
+    if (!files.length) {
+      body.innerHTML = '<div style="color:var(--muted);padding:12px">No .gguf or .safetensors weight files found in this repo.</div>';
+      return;
+    }
+    body.innerHTML = `
+      <table class="file-table">
+        <thead><tr><th>File</th><th>Quant</th><th>Size</th><th>Blackwell Fit</th><th>Action</th></tr></thead>
+        <tbody>
+          ${files.map(f => `
+            <tr>
+              <td style="font-family:var(--mono);word-break:break-all">${esc(f.filename)}</td>
+              <td><span class="tag ${f.quant_tag==='NVFP4'||f.quant_tag==='MXFP8'?'green':''}">${esc(f.quant_tag)}</span></td>
+              <td style="font-family:var(--mono);white-space:nowrap">${gi(f.size_bytes)}</td>
+              <td class="fit-${esc(f.fit_tier)}" style="font-weight:600;white-space:nowrap">${esc(f.fit_label)}</td>
+              <td><button class="btn-primary" style="width:auto;padding:5px 12px;font-size:12px" onclick="startDownload('${esc(repo)}','${esc(f.path)}')">⬇ Pull</button></td>
+            </tr>
+          `).join('')}
+        </tbody>
+      </table>`;
+  } catch (e) {
+    body.innerHTML = `<div style="color:var(--red)">Error: ${esc(e.message)}</div>`;
+  }
+}
+
+function closeHfModal() { document.getElementById('hf-modal').classList.remove('open'); }
+
+async function startDownload(repo, file) {
+  closeHfModal();
+  const res = await fetch('/api/hf/download', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ repo, file })
+  });
+  const task = await res.json();
+  if (task.error) { toast('Download error: ' + task.error); return; }
+  toast(`Downloading ${file}...`);
+  refreshDownloads();
+}
+
+async function cancelDownload(id) {
+  await fetch(`/api/downloads/${encodeURIComponent(id)}/cancel`, { method: 'POST' });
+  refreshDownloads();
+}
+
+async function refreshDownloads() {
+  const res = await fetch('/api/downloads');
+  const data = await res.json();
+  const list = data.downloads || [];
+  const active = list.filter(d => d.status === 'downloading').length;
+  const badge = document.getElementById('nav-dl-badge');
+  badge.style.display = active > 0 ? 'inline-block' : 'none';
+  badge.textContent = String(active);
+
+  const panel = document.getElementById('dl-panel');
+  if (!list.length) { panel.style.display = 'none'; return; }
+  panel.style.display = 'flex';
+  document.getElementById('dl-list').innerHTML = list.slice(0, 5).map(d => {
+    const pct = d.total_bytes > 0 ? Math.min(100, (d.bytes_downloaded / d.total_bytes) * 100) : (d.status === 'completed' ? 100 : 8);
+    return `
+      <div class="dl-item">
+        <div class="dl-item-head">
+          <span style="font-family:var(--mono)"><strong>${esc(d.file)}</strong> <span style="color:var(--muted)">(${esc(d.repo)})</span></span>
+          <div style="display:flex;gap:8px;align-items:center">
+            <span style="font-family:var(--mono);font-size:11.5px;color:var(--muted)">
+              ${d.status === 'downloading' ? `${mi(d.bytes_downloaded)} / ${d.total_bytes ? mi(d.total_bytes) : '?'} · ${d.speed_mbps.toFixed(1)} MB/s` : d.status.toUpperCase()}
+            </span>
+            ${d.status === 'downloading' ? `<button class="btn-danger" style="padding:3px 8px;font-size:11px" onclick="cancelDownload('${esc(d.id)}')">Cancel</button>` : ''}
+            ${d.status === 'completed' ? `<button class="btn-primary" style="width:auto;padding:4px 10px;font-size:11.5px" onclick="loadLocalModel('${esc(d.dest_path.replace(/\\/g,'\\\\'))}')">Load Now</button>` : ''}
+          </div>
+        </div>
+        <div class="progress"><div style="width:${pct.toFixed(1)}%"></div></div>
+        ${d.error ? `<div style="color:var(--red);font-size:11.5px">${esc(d.error)}</div>` : ''}
+      </div>`;
+  }).join('');
+}
+
+/* ===== MY LOCAL MODELS ===== */
+async function refreshLocalModels() {
+  const res = await fetch('/api/local-models');
+  const data = await res.json();
+  const models = data.models || [];
+  document.getElementById('nav-local-count').textContent = String(models.length);
+  const grid = document.getElementById('local-grid');
+  if (!models.length) {
+    grid.innerHTML = `
+      <div class="card" style="grid-column:1/-1;text-align:center;padding:34px">
+        <div style="font-size:16px;font-weight:700;margin-bottom:6px">No local GGUF models detected yet</div>
+        <div style="color:var(--muted);font-size:13px;margin-bottom:16px">Pull any official or uncensored MoE model from the Hugging Face Model Library, or add your existing model folder in Settings.</div>
+        <button class="btn-primary" style="width:auto" onclick="switchView('hf')">Open HF Model Library →</button>
+      </div>`;
+    return;
+  }
+  grid.innerHTML = models.map(m => `
+    <div class="model-card">
+      <div class="model-card-top">
+        <div>
+          <div class="model-author">${esc(m.source)} · ${esc(m.family)}</div>
+          <div class="model-title">${esc(m.display_name)}</div>
+        </div>
+        <span class="tag green">${esc(m.quant_tag)}</span>
+      </div>
+      <div class="model-stats">
+        <span>💾 ${gi(m.size_bytes)}</span>
+        ${m.num_layers ? `<span>${m.num_layers}L</span>` : ''}
+        ${m.num_experts ? `<span>${m.num_experts}E top-${m.top_k || '?'}</span>` : ''}
+      </div>
+      <div class="tag-wrap">
+        <span class="tag ${m.fit_tier==='vram_native'?'green':m.fit_tier==='s3fifo_fast'?'amber':'cyan'}">${esc(m.fit_label)}</span>
+        ${m.is_uncensored ? '<span class="tag purple">UNCENSORED</span>' : ''}
+      </div>
+      <div style="font-size:11px;font-family:var(--mono);color:var(--muted);word-break:break-all">${esc(m.path)}</div>
+      <div class="model-card-actions">
+        <button class="btn-primary" style="flex:1;padding:7px 10px;font-size:12.5px" onclick="loadLocalModel('${esc(m.path.replace(/\\/g,'\\\\'))}')">⚡ Load on Blackwell</button>
+      </div>
+    </div>
+  `).join('');
+}
+
+async function loadLocalModel(path) {
+  toast('Loading GGUF with Direct-NVMe + S3-FIFO VRAM cache...');
+  const ramCap = +(document.getElementById('load-ram-cap')?.value || 2.0);
+  const ctx = +(document.getElementById('load-ctx')?.value || 16384);
+  const res = await fetch('/api/models/load', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ path, ram_cap_gb: ramCap, context_length: ctx, use_direct_io: true, prefer_gpu: true })
+  });
+  const data = await res.json();
+  if (!res.ok) { toast('Load failed: ' + (data.error || res.status)); return; }
+  toast(`Loaded ${data.name} (GPU: ${data.gpu_active ? 'ON' : 'CPU'}, Direct-NVMe: ${data.direct_io ? 'ON' : 'OFF'})`);
+  await refreshStatus();
+  switchView('chat');
+}
+
+async function unloadModel() {
+  await fetch('/api/models/unload', { method: 'POST' });
+  toast('Model unloaded and VRAM freed.');
+  refreshStatus();
+}
+
+/* ===== BLACKWELL LAB ===== */
+async function refreshLabPlan() {
+  const m = document.getElementById('lab-model').value;
+  const ctx = document.getElementById('lab-ctx').value;
+  const ram = document.getElementById('lab-ram').value;
+  const res = await fetch(`/api/plan?model=${encodeURIComponent(m)}&ctx=${ctx}&ram_cap_gb=${ram}`);
+  const p = await res.json();
+
+  const vram = p.vram_always_resident_bytes + p.vram_kv_cache_bytes + p.vram_expert_cache_bytes;
+  const ramB = p.ram_cap_bytes;
+  const nvme = p.nvme_cold_expert_bytes + p.nvme_engram_streamed_bytes;
+  const tot = Math.max(1, vram + ramB + nvme);
+  document.getElementById('seg-vram').style.width = ((vram / tot) * 100).toFixed(1) + '%';
+  document.getElementById('seg-ram').style.width = ((ramB / tot) * 100).toFixed(1) + '%';
+  document.getElementById('seg-nvme').style.width = ((nvme / tot) * 100).toFixed(1) + '%';
+
+  const rows = [
+    ['GPU & Quantization', `${p.gpu_name} (${p.sm_arch}) · ${p.quant} weights + ${p.kv_dtype} KV`],
+    ['Tier 0 · VRAM Fixed + KV', `${gi(p.vram_always_resident_bytes)} resident + ${gi(p.vram_kv_cache_bytes)} KV (${p.context_length.toLocaleString()} ctx)`],
+    ['Tier 0 · S3-FIFO Expert Cache', `${gi(p.vram_expert_cache_bytes)} (${p.vram_cached_expert_slots}/${p.total_expert_slots} slots · ${p.vram_expert_coverage_pct.toFixed(1)}%)`],
+    ['Tier 1 · Strict Host RAM Cap', `${gi(p.ram_cap_bytes)} total (${gi(p.ram_pinned_ring_bytes)} pinned DMA ring + ${gi(p.ram_warm_expert_bytes)} warm)`],
+    ['Tier 2 · Direct-NVMe Cold', `${gi(p.nvme_cold_expert_bytes)} experts + ${gi(p.nvme_engram_streamed_bytes)} Engram PLE`],
+    ['Projected Speed', `${(p.expected_vram_hit_rate * 100).toFixed(1)}% VRAM hit · ~${p.estimated_decode_tok_s.toFixed(1)} tok/s decode · ~${p.estimated_prefill_tok_s.toFixed(0)} tok/s prefill`]
+  ];
+  document.getElementById('lab-plan-rows').innerHTML = rows.map(([k,v]) => `<tr><th style="width:260px">${k}</th><td style="font-family:var(--mono)">${v}</td></tr>`).join('');
+  document.getElementById('lab-plan-notes').innerHTML = (p.notes || []).map(n => `• ${esc(n)}`).join('<br/>');
+}
+
+async function runLiveBench() {
+  const btn = document.getElementById('btn-run-bench');
+  btn.disabled = true;
+  btn.textContent = 'Running RTX Blackwell kernels...';
+  try {
+    const res = await fetch('/api/bench', { method: 'POST' });
+    const b = await res.json();
+    if (!res.ok) { toast('Bench error: ' + (b.error || res.status)); return; }
+    document.getElementById('b-gddr').textContent = b.gddr_bandwidth_gbps.toFixed(1) + ' GB/s';
+    document.getElementById('b-pcie').textContent = b.pcie_h2d_dma_gbps.toFixed(2) + ' GB/s';
+    document.getElementById('b-nvfp4').textContent = b.nvfp4_gemv_2048_us.toFixed(1) + ' µs';
+    document.getElementById('b-arch').textContent = b.sm_arch.toUpperCase();
+    document.getElementById('b-gpu-sub').textContent = `${b.gpu_name} (${b.nvfp4_effective_gbps.toFixed(1)} GB/s NVFP4)`;
+    toast(`Benchmark complete on ${b.gpu_name}!`);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = '▶ Run Live Blackwell GPU Benchmark';
+  }
+}
+
+/* ===== SETTINGS ===== */
+async function loadSettings() {
+  const res = await fetch('/api/settings');
+  const s = await res.json();
+  document.getElementById('s-hf-token').value = s.hf_token || '';
+  document.getElementById('s-models-dir').value = s.models_dir || '';
+  document.getElementById('s-extra-dirs').value = (s.extra_scan_dirs || []).join(', ');
+  document.getElementById('s-ram-cap').value = s.default_ram_cap_gb || 2.0;
+  document.getElementById('s-ctx').value = s.default_context_length || 32768;
+  document.getElementById('s-direct').checked = !!s.use_direct_io;
+  document.getElementById('s-gpu').checked = !!s.prefer_gpu;
+  document.getElementById('dl-dest-hint').textContent = 'Saving to: ' + (s.models_dir || '');
+}
+
+async function saveSettings() {
+  const extraRaw = document.getElementById('s-extra-dirs').value;
+  const payload = {
+    hf_token: document.getElementById('s-hf-token').value.trim(),
+    models_dir: document.getElementById('s-models-dir').value.trim(),
+    extra_scan_dirs: extraRaw.split(',').map(x => x.trim()).filter(Boolean),
+    default_ram_cap_gb: +document.getElementById('s-ram-cap').value || 2.0,
+    default_context_length: +document.getElementById('s-ctx').value || 32768,
+    use_direct_io: document.getElementById('s-direct').checked,
+    prefer_gpu: document.getElementById('s-gpu').checked
+  };
+  const res = await fetch('/api/settings', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload)
+  });
+  if (res.ok) { toast('Settings saved to ~/.gravel/settings.json'); refreshStatus(); refreshLocalModels(); }
+  else toast('Failed to save settings');
+}
+
+/* ===== LIVE TELEMETRY POLL ===== */
+async function refreshStatus() {
+  try {
+    const res = await fetch('/api/status');
+    const s = await res.json();
+    if (s.gpu) {
+      document.getElementById('sb-arch').textContent = s.gpu.sm_arch.toUpperCase();
+      document.getElementById('hw-gpu-name').textContent = s.gpu.name.replace('NVIDIA GeForce ', '');
+      const used = Math.max(0, s.gpu.vram_bytes - s.gpu.free_vram_bytes);
+      document.getElementById('hw-vram-txt').textContent = `${gi(used)} / ${gi(s.gpu.vram_bytes)}`;
+      document.getElementById('hw-vram-bar').style.width = Math.min(100, Math.max(4, (used / s.gpu.vram_bytes) * 100)).toFixed(1) + '%';
+    }
+    const ramUsed = s.cache?.ram_used_bytes || 0;
+    const ramCap = s.ram_cap_bytes || (2 * 1024 ** 3);
+    document.getElementById('hw-ram-txt').textContent = `${mi(ramUsed)} / ${gi(ramCap)}`;
+    document.getElementById('hw-ram-bar').style.width = Math.min(100, Math.max(3, (ramUsed / ramCap) * 100)).toFixed(1) + '%';
+
+    const lookups = (s.cache?.vram_hits || 0) + (s.cache?.ram_hits || 0) + (s.cache?.nvme_fetches || 0);
+    const hitPct = lookups > 0 ? ((s.cache.vram_hits / lookups) * 100).toFixed(1) + '%' : '100%';
+    document.getElementById('hw-hit-txt').textContent = hitPct;
+
+    loadedModelName = s.loaded_model;
+    const dot = document.getElementById('top-dot');
+    const nameEl = document.getElementById('top-model-name');
+    const tagEl = document.getElementById('top-model-tag');
+    const uncEl = document.getElementById('top-uncensored-tag');
+    const unlBtn = document.getElementById('btn-unload');
+    if (s.loaded_model) {
+      dot.classList.add('live');
+      nameEl.textContent = s.loaded_model;
+      tagEl.style.display = 'inline-block';
+      tagEl.textContent = s.loaded_family || 'MoE';
+      tagEl.className = 'tag green';
+      uncEl.style.display = s.loaded_uncensored ? 'inline-block' : 'none';
+      unlBtn.style.display = 'inline-flex';
+    } else {
+      dot.classList.remove('live');
+      nameEl.textContent = 'No model loaded — Pick from HF Library or My Models';
+      tagEl.style.display = 'none';
+      uncEl.style.display = 'none';
+      unlBtn.style.display = 'none';
+    }
+  } catch {}
+}
+
+/* INIT */
+renderSessions();
+renderChat();
 refreshStatus();
-refreshPlan();
-setInterval(refreshStatus, 5000);
+refreshLocalModels();
+refreshDownloads();
+loadSettings();
+setInterval(refreshStatus, 3500);
+setInterval(refreshDownloads, 1200);
 </script>
 </body>
 </html>

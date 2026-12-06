@@ -15,7 +15,10 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      - name: Install Linux WebView dependencies
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libgtk-3-dev libwebkit2gtk-4.1-dev libayatana-appindicator3-dev
       - name: Run workspace tests
         run: cargo test --workspace
-      - name: Build release binary
-        run: cargo build --release --bin gravel
+      - name: Build CLI and Desktop release binaries
+        run: cargo build --release --bin gravel --bin gravel-desktop
