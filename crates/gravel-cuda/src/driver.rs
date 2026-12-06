@@ -54,6 +54,7 @@ pub struct CudaDriver {
     cu_device_total_mem: unsafe extern "C" fn(*mut usize, CuDevice) -> CuResult,
     cu_device_get_attribute: unsafe extern "C" fn(*mut c_int, c_int, CuDevice) -> CuResult,
     cu_ctx_create: unsafe extern "C" fn(*mut CuContext, c_uint, CuDevice) -> CuResult,
+    cu_ctx_set_current: unsafe extern "C" fn(CuContext) -> CuResult,
     cu_ctx_destroy: unsafe extern "C" fn(CuContext) -> CuResult,
     cu_ctx_synchronize: unsafe extern "C" fn() -> CuResult,
     cu_mem_get_info: unsafe extern "C" fn(*mut usize, *mut usize) -> CuResult,
@@ -149,6 +150,7 @@ impl CudaDriver {
                 cu_device_total_mem: sym!(b"cuDeviceTotalMem_v2\0", unsafe extern "C" fn(*mut usize, CuDevice) -> CuResult),
                 cu_device_get_attribute: sym!(b"cuDeviceGetAttribute\0", unsafe extern "C" fn(*mut c_int, c_int, CuDevice) -> CuResult),
                 cu_ctx_create: sym!(b"cuCtxCreate_v2\0", unsafe extern "C" fn(*mut CuContext, c_uint, CuDevice) -> CuResult),
+                cu_ctx_set_current: sym!(b"cuCtxSetCurrent\0", unsafe extern "C" fn(CuContext) -> CuResult),
                 cu_ctx_destroy: sym!(b"cuCtxDestroy_v2\0", unsafe extern "C" fn(CuContext) -> CuResult),
                 cu_ctx_synchronize: sym!(b"cuCtxSynchronize\0", unsafe extern "C" fn() -> CuResult),
                 cu_mem_get_info: sym!(b"cuMemGetInfo_v2\0", unsafe extern "C" fn(*mut usize, *mut usize) -> CuResult),
@@ -249,11 +251,41 @@ impl CudaDriver {
     }
 }
 
+/// Reference-counted CUDA context handle ensuring `cuCtxDestroy` runs ONLY after all
+/// `DeviceBuffer`s, `PinnedHostBuffer`s, streams, and modules referencing this context are dropped.
+struct CudaContextHandle {
+    drv: Arc<CudaDriver>,
+    ctx: CuContext,
+}
+
+unsafe impl Send for CudaContextHandle {}
+unsafe impl Sync for CudaContextHandle {}
+
+impl CudaContextHandle {
+    #[inline]
+    fn bind(&self) -> Result<()> {
+        cu_check(
+            unsafe { (self.drv.cu_ctx_set_current)(self.ctx) },
+            "cuCtxSetCurrent",
+        )
+    }
+}
+
+impl Drop for CudaContextHandle {
+    fn drop(&mut self) {
+        if !self.ctx.is_null() {
+            unsafe {
+                let _ = (self.drv.cu_ctx_destroy)(self.ctx);
+            }
+        }
+    }
+}
+
 /// Active Blackwell CUDA execution engine owning a device context, dual async streams
 /// (`compute_stream` + `dma_stream`), and JIT-compiled Gravel PTX kernels.
 pub struct BlackwellRuntime {
     drv: Arc<CudaDriver>,
-    ctx: CuContext,
+    ctx_handle: Arc<CudaContextHandle>,
     module: CuModule,
     pub compute_stream: CuStream,
     pub dma_stream: CuStream,
@@ -350,9 +382,14 @@ impl BlackwellRuntime {
         let fn_axpy = get_fn("gravel_axpy")?;
         let fn_bw_copy = get_fn("gravel_bw_copy")?;
 
+        let ctx_handle = Arc::new(CudaContextHandle {
+            drv: Arc::clone(&drv),
+            ctx,
+        });
+
         Ok(Self {
             drv,
-            ctx,
+            ctx_handle,
             module,
             compute_stream,
             dma_stream,
@@ -368,7 +405,16 @@ impl BlackwellRuntime {
         })
     }
 
+    /// Bind this runtime's CUDA context to the calling OS thread.
+    /// Required whenever `BlackwellRuntime` is accessed from async/Tokio worker threads
+    /// other than the thread that created it (prevents `CUDA_ERROR_INVALID_CONTEXT = 201`).
+    #[inline]
+    pub fn bind_current(&self) -> Result<()> {
+        self.ctx_handle.bind()
+    }
+
     pub fn mem_info(&self) -> Result<(u64, u64)> {
+        self.bind_current()?;
         let mut free: usize = 0;
         let mut total: usize = 0;
         cu_check(unsafe { (self.drv.cu_mem_get_info)(&mut free, &mut total) }, "cuMemGetInfo")?;
@@ -376,16 +422,18 @@ impl BlackwellRuntime {
     }
 
     pub fn alloc_device(&self, bytes: usize) -> Result<DeviceBuffer> {
+        self.bind_current()?;
         let mut ptr: CuDevicePtr = 0;
         cu_check(unsafe { (self.drv.cu_mem_alloc)(&mut ptr, bytes.max(4)) }, "cuMemAlloc")?;
         Ok(DeviceBuffer {
-            drv: Arc::clone(&self.drv),
+            ctx_handle: Arc::clone(&self.ctx_handle),
             ptr,
             len: bytes,
         })
     }
 
     pub fn alloc_pinned(&self, bytes: usize) -> Result<PinnedHostBuffer> {
+        self.bind_current()?;
         let mut ptr: *mut c_void = ptr::null_mut();
         cu_check(
             unsafe {
@@ -398,13 +446,14 @@ impl BlackwellRuntime {
             "cuMemHostAlloc",
         )?;
         Ok(PinnedHostBuffer {
-            drv: Arc::clone(&self.drv),
+            ctx_handle: Arc::clone(&self.ctx_handle),
             ptr: ptr as *mut u8,
             len: bytes,
         })
     }
 
     pub fn upload(&self, dst: &DeviceBuffer, src: &[u8]) -> Result<()> {
+        self.bind_current()?;
         cu_check(
             unsafe { (self.drv.cu_memcpy_h_to_d)(dst.ptr, src.as_ptr() as *const c_void, src.len()) },
             "cuMemcpyHtoD",
@@ -412,6 +461,7 @@ impl BlackwellRuntime {
     }
 
     pub fn upload_async_dma(&self, dst: &DeviceBuffer, src: &PinnedHostBuffer, bytes: usize) -> Result<()> {
+        self.bind_current()?;
         cu_check(
             unsafe {
                 (self.drv.cu_memcpy_h_to_d_async)(
@@ -426,6 +476,7 @@ impl BlackwellRuntime {
     }
 
     pub fn download(&self, src: &DeviceBuffer, dst: &mut [u8]) -> Result<()> {
+        self.bind_current()?;
         cu_check(
             unsafe { (self.drv.cu_memcpy_d_to_h)(dst.as_mut_ptr() as *mut c_void, src.ptr, dst.len()) },
             "cuMemcpyDtoH",
@@ -447,14 +498,17 @@ impl BlackwellRuntime {
     }
 
     pub fn sync_compute(&self) -> Result<()> {
+        self.bind_current()?;
         cu_check(unsafe { (self.drv.cu_stream_synchronize)(self.compute_stream) }, "sync_compute")
     }
 
     pub fn sync_dma(&self) -> Result<()> {
+        self.bind_current()?;
         cu_check(unsafe { (self.drv.cu_stream_synchronize)(self.dma_stream) }, "sync_dma")
     }
 
     pub fn sync_all(&self) -> Result<()> {
+        self.bind_current()?;
         cu_check(unsafe { (self.drv.cu_ctx_synchronize)() }, "cuCtxSynchronize")
     }
 
@@ -467,6 +521,7 @@ impl BlackwellRuntime {
         rows: u32,
         cols: u32,
     ) -> Result<()> {
+        self.bind_current()?;
         let mut w_ptr = w.ptr;
         let mut x_ptr = x.ptr;
         let mut y_ptr = y.ptr;
@@ -504,6 +559,7 @@ impl BlackwellRuntime {
         rows: u32,
         cols: u32,
     ) -> Result<()> {
+        self.bind_current()?;
         let mut w_ptr = w.ptr;
         let mut x_ptr = x.ptr;
         let mut y_ptr = y.ptr;
@@ -541,6 +597,7 @@ impl BlackwellRuntime {
         rows: u32,
         cols: u32,
     ) -> Result<()> {
+        self.bind_current()?;
         let mut w_ptr = w.ptr;
         let mut x_ptr = x.ptr;
         let mut y_ptr = y.ptr;
@@ -578,6 +635,7 @@ impl BlackwellRuntime {
         rows: u32,
         cols: u32,
     ) -> Result<()> {
+        self.bind_current()?;
         let mut w_ptr = w.ptr;
         let mut x_ptr = x.ptr;
         let mut y_ptr = y.ptr;
@@ -616,6 +674,7 @@ impl BlackwellRuntime {
         eps: f32,
         offset: f32,
     ) -> Result<()> {
+        self.bind_current()?;
         let mut x_ptr = x.ptr;
         let mut w_ptr = w.ptr;
         let mut out_ptr = out.ptr;
@@ -654,6 +713,7 @@ impl BlackwellRuntime {
         out: &DeviceBuffer,
         n: u32,
     ) -> Result<()> {
+        self.bind_current()?;
         let mut g_ptr = gate.ptr;
         let mut u_ptr = up.ptr;
         let mut o_ptr = out.ptr;
@@ -690,6 +750,7 @@ impl BlackwellRuntime {
         alpha: f32,
         n: u32,
     ) -> Result<()> {
+        self.bind_current()?;
         let mut d_ptr = dst.ptr;
         let mut s_ptr = src.ptr;
         let mut a = alpha;
@@ -721,6 +782,7 @@ impl BlackwellRuntime {
     /// Measure real GPU GDDR7 VRAM bandwidth (GB/s) and Async PCIe H2D DMA speed (GB/s)
     /// using hardware CUDA events!
     pub fn benchmark_hardware(&self) -> Result<BlackwellBenchResult> {
+        self.bind_current()?;
         // 1. GDDR7 device-to-device float4 copy benchmark (64 MiB x 20 iters)
         let bytes = 64 * 1024 * 1024usize;
         let vec4_count = (bytes / 16) as u32;
@@ -834,17 +896,17 @@ impl BlackwellRuntime {
 impl Drop for BlackwellRuntime {
     fn drop(&mut self) {
         unsafe {
+            let _ = self.ctx_handle.bind();
             let _ = (self.drv.cu_stream_destroy)(self.compute_stream);
             let _ = (self.drv.cu_stream_destroy)(self.dma_stream);
             let _ = (self.drv.cu_module_unload)(self.module);
-            let _ = (self.drv.cu_ctx_destroy)(self.ctx);
         }
     }
 }
 
 /// Owned GPU VRAM allocation.
 pub struct DeviceBuffer {
-    drv: Arc<CudaDriver>,
+    ctx_handle: Arc<CudaContextHandle>,
     pub ptr: CuDevicePtr,
     pub len: usize,
 }
@@ -856,7 +918,8 @@ impl Drop for DeviceBuffer {
     fn drop(&mut self) {
         if self.ptr != 0 {
             unsafe {
-                let _ = (self.drv.cu_mem_free)(self.ptr);
+                let _ = self.ctx_handle.bind();
+                let _ = (self.ctx_handle.drv.cu_mem_free)(self.ptr);
             }
         }
     }
@@ -864,7 +927,7 @@ impl Drop for DeviceBuffer {
 
 /// Owned page-locked (pinned) host staging buffer for zero-copy Async PCIe DMA.
 pub struct PinnedHostBuffer {
-    drv: Arc<CudaDriver>,
+    ctx_handle: Arc<CudaContextHandle>,
     pub ptr: *mut u8,
     pub len: usize,
 }
@@ -886,7 +949,8 @@ impl Drop for PinnedHostBuffer {
     fn drop(&mut self) {
         if !self.ptr.is_null() {
             unsafe {
-                let _ = (self.drv.cu_mem_free_host)(self.ptr as *mut c_void);
+                let _ = self.ctx_handle.bind();
+                let _ = (self.ctx_handle.drv.cu_mem_free_host)(self.ptr as *mut c_void);
             }
         }
     }
@@ -999,5 +1063,25 @@ mod tests {
             let expected = silu(x[i]) * norm_w[i];
             assert!((expected - swi_gpu[i]).abs() < 1e-3, "SwiGLU mismatch at {i}");
         }
+    }
+
+    #[test]
+    fn test_cross_thread_cuda_context_binding() {
+        let Ok(rt) = BlackwellRuntime::new(0) else {
+            return;
+        };
+        let d_buf = rt.alloc_device(256).unwrap();
+        let rt = Arc::new(rt);
+        let rt_clone = Arc::clone(&rt);
+        // Simulate Tokio spawn_blocking running inference on a different OS thread than model load!
+        std::thread::spawn(move || {
+            let input: Vec<f32> = (0..64).map(|i| i as f32 * 0.5).collect();
+            rt_clone.upload_f32(&d_buf, &input).unwrap();
+            let mut output = vec![0.0f32; 64];
+            rt_clone.download_f32(&d_buf, &mut output).unwrap();
+            assert_eq!(input, output);
+        })
+        .join()
+        .unwrap();
     }
 }
