@@ -5,6 +5,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::scanner::{default_models_dir, home_dir};
 
+fn default_thinking_mode() -> String {
+    "balanced".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DesktopSettings {
     pub models_dir: String,
@@ -14,6 +18,8 @@ pub struct DesktopSettings {
     pub default_context_length: usize,
     pub use_direct_io: bool,
     pub prefer_gpu: bool,
+    #[serde(default = "default_thinking_mode")]
+    pub thinking_mode: String,
 }
 
 impl Default for DesktopSettings {
@@ -26,6 +32,7 @@ impl Default for DesktopSettings {
             default_context_length: 32_768,
             use_direct_io: true,
             prefer_gpu: true,
+            thinking_mode: default_thinking_mode(),
         }
     }
 }

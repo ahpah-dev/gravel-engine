@@ -6,8 +6,9 @@ pub mod settings;
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, RwLock};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{header, StatusCode};
@@ -20,7 +21,7 @@ use gravel_core::{plan_placement, GpuProfile, HostHardware, Result};
 use gravel_cuda::{BlackwellRuntime, CudaDriver};
 use gravel_models::{
     find_catalog_entry, flagship_catalog, parse_assistant_output, EngineConfig, GravelEngine,
-    SamplingParams,
+    SamplingParams, ThinkingMode,
 };
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
@@ -39,12 +40,57 @@ const DASHBOARD_HTML: &str = include_str!("dashboard.html");
 const LOGO_SVG: &str = include_str!("../../../assets/gravel-logo-mark.svg");
 const LOGO_JPG: &[u8] = include_bytes!("../../../assets/gravel-logo.jpg");
 
+#[derive(Debug, Clone, Default)]
+struct ModelStatusSnapshot {
+    loaded_model: Option<String>,
+    loaded_family: Option<String>,
+    loaded_uncensored: bool,
+    direct_io: bool,
+    cache: CacheStats,
+}
+
+impl ModelStatusSnapshot {
+    fn from_engine(eng: &GravelEngine) -> Self {
+        Self {
+            loaded_model: Some(eng.config.name.clone()),
+            loaded_family: Some(format!("{:?}", eng.config.family)),
+            loaded_uncensored: eng.config.is_uncensored_variant,
+            direct_io: eng.is_direct_io_active(),
+            cache: eng.cache_stats(),
+        }
+    }
+
+    fn empty(direct_io: bool, ram_cap_bytes: u64) -> Self {
+        Self {
+            loaded_model: None,
+            loaded_family: None,
+            loaded_uncensored: false,
+            direct_io,
+            cache: CacheStats {
+                ram_cap_bytes,
+                ..Default::default()
+            },
+        }
+    }
+}
+
+struct GeneratingGuard(Arc<AtomicBool>);
+
+impl Drop for GeneratingGuard {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub engine: Arc<Mutex<Option<GravelEngine>>>,
     pub loaded_path: Arc<Mutex<Option<String>>>,
     pub settings: Arc<Mutex<DesktopSettings>>,
     pub downloads: Arc<DownloadManager>,
+    pub active_cancel: Arc<AtomicBool>,
+    pub active_generating: Arc<AtomicBool>,
+    status_snapshot: Arc<RwLock<ModelStatusSnapshot>>,
     pub gpu: Option<GpuProfile>,
     pub host: HostHardware,
     pub ram_cap_bytes: u64,
@@ -62,6 +108,7 @@ struct StatusResponse {
     loaded_family: Option<String>,
     loaded_uncensored: bool,
     direct_io: bool,
+    generating: bool,
     cache: CacheStats,
 }
 
@@ -147,6 +194,8 @@ struct ChatCompletionReq {
     repeat_penalty: Option<f32>,
     max_tokens: Option<usize>,
     stream: Option<bool>,
+    thinking_mode: Option<String>,
+    thinking_budget: Option<usize>,
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone)]
@@ -176,11 +225,20 @@ pub fn build_router(
         settings.default_ram_cap_gb = ram_cap_bytes as f64 / (1024.0 * 1024.0 * 1024.0);
     }
 
+    let active_ram_cap = (settings.default_ram_cap_gb * 1024.0 * 1024.0 * 1024.0) as u64;
+    let initial_snapshot = match engine.as_ref() {
+        Some(eng) => ModelStatusSnapshot::from_engine(eng),
+        None => ModelStatusSnapshot::empty(settings.use_direct_io, active_ram_cap),
+    };
+
     let state = AppState {
         engine: Arc::new(Mutex::new(engine)),
         loaded_path: Arc::new(Mutex::new(loaded_path)),
         settings: Arc::new(Mutex::new(settings)),
         downloads: Arc::new(DownloadManager::new()),
+        active_cancel: Arc::new(AtomicBool::new(false)),
+        active_generating: Arc::new(AtomicBool::new(false)),
+        status_snapshot: Arc::new(RwLock::new(initial_snapshot)),
         gpu,
         host,
         ram_cap_bytes,
@@ -195,8 +253,9 @@ pub fn build_router(
             "/health",
             get(|| async { Json(serde_json::json!({ "status": "ok", "engine": "gravel" })) }),
         )
-        // Telemetry, Planner, Hardware Benchmark
+        // Telemetry, Planner, Hardware Benchmark, Instant Chat Stop
         .route("/api/status", get(status_handler))
+        .route("/api/chat/stop", post(chat_stop_handler))
         .route("/api/catalog", get(|| async { Json(flagship_catalog()) }))
         .route("/api/plan", get(plan_handler))
         .route("/api/bench", post(bench_handler))
@@ -251,33 +310,37 @@ async fn logo_jpg_handler() -> Response {
     ([(header::CONTENT_TYPE, "image/jpeg")], LOGO_JPG).into_response()
 }
 
+async fn chat_stop_handler(State(state): State<AppState>) -> Json<serde_json::Value> {
+    state.active_cancel.store(true, Ordering::SeqCst);
+    Json(serde_json::json!({
+        "status": "stopping",
+        "cancelled": true
+    }))
+}
+
 async fn status_handler(State(state): State<AppState>) -> Json<StatusResponse> {
-    let guard = state.engine.lock().await;
     let path_guard = state.loaded_path.lock().await;
     let settings = state.settings.lock().await;
     let active_ram_cap = (settings.default_ram_cap_gb * 1024.0 * 1024.0 * 1024.0) as u64;
 
-    let (loaded_model, loaded_family, loaded_uncensored, direct_io, cache) =
-        if let Some(eng) = guard.as_ref() {
-            (
-                Some(eng.config.name.clone()),
-                Some(format!("{:?}", eng.config.family)),
-                eng.config.is_uncensored_variant,
-                eng.is_direct_io_active(),
-                eng.cache_stats(),
-            )
+    // Never block `/api/status` behind an in-flight inference lock.
+    let snap = if let Ok(guard) = state.engine.try_lock() {
+        let fresh = if let Some(eng) = guard.as_ref() {
+            ModelStatusSnapshot::from_engine(eng)
         } else {
-            (
-                None,
-                None,
-                false,
-                settings.use_direct_io,
-                CacheStats {
-                    ram_cap_bytes: active_ram_cap,
-                    ..Default::default()
-                },
-            )
+            ModelStatusSnapshot::empty(settings.use_direct_io, active_ram_cap)
         };
+        if let Ok(mut cached) = state.status_snapshot.write() {
+            *cached = fresh.clone();
+        }
+        fresh
+    } else {
+        state
+            .status_snapshot
+            .read()
+            .map(|s| s.clone())
+            .unwrap_or_else(|_| ModelStatusSnapshot::empty(settings.use_direct_io, active_ram_cap))
+    };
 
     Json(StatusResponse {
         engine: "gravel-engine",
@@ -285,12 +348,13 @@ async fn status_handler(State(state): State<AppState>) -> Json<StatusResponse> {
         gpu: state.gpu.as_ref().map(GpuProfileDto::from),
         host: state.host.clone(),
         ram_cap_bytes: active_ram_cap,
-        loaded_model,
+        loaded_model: snap.loaded_model,
         loaded_path: path_guard.clone(),
-        loaded_family,
-        loaded_uncensored,
-        direct_io,
-        cache,
+        loaded_family: snap.loaded_family,
+        loaded_uncensored: snap.loaded_uncensored,
+        direct_io: snap.direct_io,
+        generating: state.active_generating.load(Ordering::Relaxed),
+        cache: snap.cache,
     })
 }
 
@@ -533,8 +597,13 @@ async fn load_model_handler(
             let family = format!("{:?}", eng.config.family);
             let gpu_active = eng.is_gpu_active();
             let direct_io = eng.is_direct_io_active();
+            let snap = ModelStatusSnapshot::from_engine(&eng);
+            state.active_cancel.store(true, Ordering::SeqCst);
             *state.engine.lock().await = Some(eng);
             *state.loaded_path.lock().await = Some(req.path.clone());
+            if let Ok(mut cached) = state.status_snapshot.write() {
+                *cached = snap;
+            }
             Json(serde_json::json!({
                 "status": "loaded",
                 "name": name,
@@ -559,8 +628,14 @@ async fn load_model_handler(
 }
 
 async fn unload_model_handler(State(state): State<AppState>) -> Json<serde_json::Value> {
+    state.active_cancel.store(true, Ordering::SeqCst);
     *state.engine.lock().await = None;
     *state.loaded_path.lock().await = None;
+    let settings = state.settings.lock().await;
+    let active_ram_cap = (settings.default_ram_cap_gb * 1024.0 * 1024.0 * 1024.0) as u64;
+    if let Ok(mut cached) = state.status_snapshot.write() {
+        *cached = ModelStatusSnapshot::empty(settings.use_direct_io, active_ram_cap);
+    }
     Json(serde_json::json!({ "status": "unloaded" }))
 }
 
@@ -727,11 +802,68 @@ async fn openai_models_handler(State(state): State<AppState>) -> Json<serde_json
     Json(serde_json::json!({ "object": "list", "data": data }))
 }
 
+/// Strips `<think>...</think>`, `<|thought|>...</|thought|>`, and `<|thought|>...<|/thought|>`
+/// blocks (including any trailing unclosed block from an aborted turn) from prior assistant
+/// messages so multi-turn chats never re-feed old reasoning traces.
+pub fn strip_thinking_blocks(text: &str) -> String {
+    let mut out = text.to_string();
+    for (open, closes) in [
+        ("<think>", &["</think>"][..]),
+        ("<|thought|>", &["</|thought|>", "<|/thought|>"][..]),
+    ] {
+        while let Some(start) = out.find(open) {
+            let after_open = start + open.len();
+            let close_match = closes
+                .iter()
+                .filter_map(|c| out[after_open..].find(c).map(|pos| (pos, c.len())))
+                .min_by_key(|(pos, _)| *pos);
+            if let Some((rel_end, close_len)) = close_match {
+                out.replace_range(start..after_open + rel_end + close_len, "");
+            } else {
+                out.truncate(start);
+                break;
+            }
+        }
+    }
+    out.trim().to_string()
+}
+
+fn is_currently_thinking(text: &str) -> bool {
+    let last_open = text.rfind("<think>").max(text.rfind("<|thought|>"));
+    let Some(open_pos) = last_open else {
+        return false;
+    };
+    let last_close = text
+        .rfind("</think>")
+        .max(text.rfind("</|thought|>"))
+        .max(text.rfind("<|/thought|>"));
+    match last_close {
+        Some(close_pos) => open_pos > close_pos,
+        None => true,
+    }
+}
+
+fn parse_thinking_mode(mode: &str) -> ThinkingMode {
+    match mode.trim().to_ascii_lowercase().as_str() {
+        "instant" => ThinkingMode::Instant,
+        "deep" => ThinkingMode::Deep,
+        _ => ThinkingMode::Balanced,
+    }
+}
+
+fn resolve_thinking_budget(mode: ThinkingMode, requested: Option<usize>) -> usize {
+    requested.unwrap_or_else(|| mode.default_budget())
+}
+
 fn format_chat_prompt(
     messages: &[ChatMessage],
     system: Option<&str>,
     family: gravel_models::ModelFamily,
+    thinking_mode: Option<&str>,
 ) -> String {
+    let instant_mode = thinking_mode
+        .map(|m| m.eq_ignore_ascii_case("instant"))
+        .unwrap_or(false);
     let mut prompt = String::new();
     match family {
         gravel_models::ModelFamily::Flint => {
@@ -742,19 +874,32 @@ fn format_chat_prompt(
                 match m.role.as_str() {
                     "system" => prompt.push_str(&format!("<|system|>{}", m.content)),
                     "user" => prompt.push_str(&format!("<|user|>{}", m.content)),
-                    "assistant" => prompt.push_str(&format!("<|assistant|>{}", m.content)),
+                    "assistant" => {
+                        let clean = strip_thinking_blocks(&m.content);
+                        prompt.push_str(&format!("<|assistant|>{clean}"));
+                    }
                     _ => prompt.push_str(&format!("<|observation|>{}", m.content)),
                 }
             }
             prompt.push_str("<|assistant|>");
+            if instant_mode {
+                prompt.push_str("<think></think>\n");
+            }
         }
         gravel_models::ModelFamily::Gemma4Moe => {
             if let Some(sys) = system.filter(|s| !s.trim().is_empty()) {
                 prompt.push_str(&format!("<start_of_turn>system\n{sys}<end_of_turn>\n"));
             }
             for m in messages {
-                let role = if m.role == "assistant" { "model" } else { m.role.as_str() };
-                prompt.push_str(&format!("<start_of_turn>{role}\n{}<end_of_turn>\n", m.content));
+                if m.role == "assistant" {
+                    let clean = strip_thinking_blocks(&m.content);
+                    prompt.push_str(&format!("<start_of_turn>model\n{clean}<end_of_turn>\n"));
+                } else {
+                    prompt.push_str(&format!(
+                        "<start_of_turn>{}\n{}<end_of_turn>\n",
+                        m.role, m.content
+                    ));
+                }
             }
             prompt.push_str("<start_of_turn>model\n");
         }
@@ -763,9 +908,20 @@ fn format_chat_prompt(
                 prompt.push_str(&format!("<|im_start|>system\n{sys}<|im_end|>\n"));
             }
             for m in messages {
-                prompt.push_str(&format!("<|im_start|>{}\n{}<|im_end|>\n", m.role, m.content));
+                if m.role == "assistant" {
+                    let clean = strip_thinking_blocks(&m.content);
+                    prompt.push_str(&format!("<|im_start|>assistant\n{clean}<|im_end|>\n"));
+                } else {
+                    prompt.push_str(&format!(
+                        "<|im_start|>{}\n{}<|im_end|>\n",
+                        m.role, m.content
+                    ));
+                }
             }
             prompt.push_str("<|im_start|>assistant\n");
+            if instant_mode && matches!(family, gravel_models::ModelFamily::GenericMoe) {
+                prompt.push_str("<think></think>\n");
+            }
         }
     }
     prompt
@@ -775,6 +931,8 @@ async fn openai_chat_handler(
     State(state): State<AppState>,
     Json(req): Json<ChatCompletionReq>,
 ) -> Response {
+    let default_mode = state.settings.lock().await.thinking_mode.clone();
+
     let family = {
         let guard = state.engine.lock().await;
         let Some(eng) = guard.as_ref() else {
@@ -792,7 +950,20 @@ async fn openai_chat_handler(
         eng.config.family
     };
 
-    let prompt = format_chat_prompt(&req.messages, None, family);
+    let requested_mode = req
+        .thinking_mode
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(default_mode);
+    let effective_mode = if req.thinking_budget == Some(0) && req.thinking_mode.is_none() {
+        "instant".to_string()
+    } else {
+        requested_mode
+    };
+    let parsed_mode = parse_thinking_mode(&effective_mode);
+    let effective_budget = resolve_thinking_budget(parsed_mode, req.thinking_budget);
+
+    let prompt = format_chat_prompt(&req.messages, None, family, Some(&effective_mode));
     let params = SamplingParams {
         temperature: req.temperature.unwrap_or(0.7),
         top_p: req.top_p.unwrap_or(0.95),
@@ -801,24 +972,56 @@ async fn openai_chat_handler(
         repeat_penalty: req.repeat_penalty.unwrap_or(1.08),
         max_tokens: req.max_tokens.unwrap_or(512),
         seed: None,
+        thinking_mode: parsed_mode,
+        thinking_budget: effective_budget,
     };
+
+    // Reset cancellation flag for the new generation request.
+    state.active_cancel.store(false, Ordering::SeqCst);
 
     if req.stream.unwrap_or(false) {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<std::result::Result<Event, Infallible>>();
         let engine_arc = Arc::clone(&state.engine);
+        let cancel_arc = Arc::clone(&state.active_cancel);
+        let gen_arc = Arc::clone(&state.active_generating);
+        let snap_arc = Arc::clone(&state.status_snapshot);
         let req_model = req.model.clone();
 
-        tokio::spawn(async move {
-            let mut guard = engine_arc.lock().await;
+        tokio::task::spawn_blocking(move || {
+            gen_arc.store(true, Ordering::SeqCst);
+            let _gen_guard = GeneratingGuard(Arc::clone(&gen_arc));
+
+            let mut guard = engine_arc.blocking_lock();
             let Some(eng) = guard.as_mut() else {
+                let _ = tx.send(Ok(Event::default().data("[DONE]")));
                 return;
             };
             let model_name = req_model.unwrap_or_else(|| eng.config.name.clone());
             let now = unix_ts();
             let id = format!("chatcmpl-gravel-{now}");
 
-            let res = eng.generate(&prompt, &params, |piece| {
-                let chunk = serde_json::json!({
+            if cancel_arc.load(Ordering::Relaxed) {
+                let _ = tx.send(Ok(Event::default().data("[DONE]")));
+                return;
+            }
+
+            let start_time = Instant::now();
+            let mut token_count: usize = 0;
+            let mut acc_text = String::new();
+            let mut client_disconnected = false;
+
+            let res = eng.generate_cancellable(
+                &prompt,
+                &params,
+                Some(Arc::clone(&cancel_arc)),
+                |piece| {
+                if cancel_arc.load(Ordering::Relaxed) {
+                    return false;
+                }
+                token_count += 1;
+                acc_text.push_str(piece);
+
+                let mut chunk = serde_json::json!({
                     "id": id,
                     "object": "chat.completion.chunk",
                     "created": now,
@@ -829,47 +1032,77 @@ async fn openai_chat_handler(
                         "finish_reason": serde_json::Value::Null
                     }]
                 });
-                tx.send(Ok(Event::default().data(chunk.to_string()))).is_ok()
+
+                if token_count == 1 || token_count % 2 == 0 {
+                    let elapsed = start_time.elapsed().as_secs_f64();
+                    let live_tps = if elapsed > 1e-4 {
+                        token_count as f64 / elapsed
+                    } else {
+                        0.0
+                    };
+                    chunk["gravel_live"] = serde_json::json!({
+                        "tokens": token_count,
+                        "tok_s": live_tps,
+                        "elapsed_s": elapsed,
+                        "in_thinking": is_currently_thinking(&acc_text),
+                        "thinking_budget": effective_budget
+                    });
+                }
+
+                if tx.send(Ok(Event::default().data(chunk.to_string()))).is_err() {
+                    client_disconnected = true;
+                    cancel_arc.store(true, Ordering::Relaxed);
+                    return false;
+                }
+                !cancel_arc.load(Ordering::Relaxed)
             });
 
-            match res {
-                Ok((_full, metrics)) => {
-                    let final_chunk = serde_json::json!({
-                        "id": id,
-                        "object": "chat.completion.chunk",
-                        "created": now,
-                        "model": model_name,
-                        "choices": [{
-                            "index": 0,
-                            "delta": {},
-                            "finish_reason": "stop"
-                        }],
-                        "gravel_metrics": {
-                            "decode_tok_s": metrics.decode_tok_s,
-                            "vram_hit_rate": metrics.cache_stats.vram_hit_rate(),
-                            "ram_used_bytes": metrics.cache_stats.ram_used_bytes,
-                            "prompt_tokens": metrics.prompt_tokens,
-                            "completion_tokens": metrics.completion_tokens
-                        }
-                    });
-                    let _ = tx.send(Ok(Event::default().data(final_chunk.to_string())));
-                }
-                Err(e) => {
-                    let err_chunk = serde_json::json!({
-                        "id": id,
-                        "object": "chat.completion.chunk",
-                        "created": now,
-                        "model": model_name,
-                        "choices": [{
-                            "index": 0,
-                            "delta": { "content": format!("\n⚠️ Inference error: {e}") },
-                            "finish_reason": "error"
-                        }]
-                    });
-                    let _ = tx.send(Ok(Event::default().data(err_chunk.to_string())));
-                }
+            if let Ok(mut cached) = snap_arc.write() {
+                *cached = ModelStatusSnapshot::from_engine(eng);
             }
-            let _ = tx.send(Ok(Event::default().data("[DONE]")));
+
+            if !client_disconnected {
+                let was_cancelled = cancel_arc.load(Ordering::Relaxed);
+                match res {
+                    Ok((_full, metrics)) => {
+                        let final_chunk = serde_json::json!({
+                            "id": id,
+                            "object": "chat.completion.chunk",
+                            "created": now,
+                            "model": model_name,
+                            "choices": [{
+                                "index": 0,
+                                "delta": {},
+                                "finish_reason": "stop"
+                            }],
+                            "gravel_metrics": {
+                                "decode_tok_s": metrics.decode_tok_s,
+                                "vram_hit_rate": metrics.cache_stats.vram_hit_rate(),
+                                "ram_used_bytes": metrics.cache_stats.ram_used_bytes,
+                                "prompt_tokens": metrics.prompt_tokens,
+                                "completion_tokens": metrics.completion_tokens,
+                                "cancelled": was_cancelled
+                            }
+                        });
+                        let _ = tx.send(Ok(Event::default().data(final_chunk.to_string())));
+                    }
+                    Err(e) => {
+                        let err_chunk = serde_json::json!({
+                            "id": id,
+                            "object": "chat.completion.chunk",
+                            "created": now,
+                            "model": model_name,
+                            "choices": [{
+                                "index": 0,
+                                "delta": { "content": format!("\n⚠️ Inference error: {e}") },
+                                "finish_reason": "error"
+                            }]
+                        });
+                        let _ = tx.send(Ok(Event::default().data(err_chunk.to_string())));
+                    }
+                }
+                let _ = tx.send(Ok(Event::default().data("[DONE]")));
+            }
         });
 
         return Sse::new(UnboundedReceiverStream::new(rx))
@@ -877,11 +1110,38 @@ async fn openai_chat_handler(
             .into_response();
     }
 
-    let mut guard = state.engine.lock().await;
-    let eng = guard.as_mut().unwrap();
-    let model_name = req.model.unwrap_or_else(|| eng.config.name.clone());
-    match eng.generate(&prompt, &params, |_| true) {
-        Ok((raw, metrics)) => {
+    let engine_arc = Arc::clone(&state.engine);
+    let cancel_arc = Arc::clone(&state.active_cancel);
+    let gen_arc = Arc::clone(&state.active_generating);
+    let snap_arc = Arc::clone(&state.status_snapshot);
+    let req_model = req.model.clone();
+
+    let joined = tokio::task::spawn_blocking(move || {
+        gen_arc.store(true, Ordering::SeqCst);
+        let _gen_guard = GeneratingGuard(Arc::clone(&gen_arc));
+
+        let mut guard = engine_arc.blocking_lock();
+        let Some(eng) = guard.as_mut() else {
+            return Err("No model is currently loaded.".to_string());
+        };
+        let model_name = req_model.unwrap_or_else(|| eng.config.name.clone());
+        let res = eng
+            .generate_cancellable(
+                &prompt,
+                &params,
+                Some(Arc::clone(&cancel_arc)),
+                |_| !cancel_arc.load(Ordering::Relaxed),
+            )
+            .map_err(|e| e.to_string());
+        if let Ok(mut cached) = snap_arc.write() {
+            *cached = ModelStatusSnapshot::from_engine(eng);
+        }
+        res.map(|(raw, metrics)| (model_name, raw, metrics, cancel_arc.load(Ordering::Relaxed)))
+    })
+    .await;
+
+    match joined {
+        Ok(Ok((model_name, raw, metrics, was_cancelled))) => {
             let parsed = parse_assistant_output(&raw);
             let now = unix_ts();
             Json(serde_json::json!({
@@ -908,11 +1168,17 @@ async fn openai_chat_handler(
                     "decode_tok_s": metrics.decode_tok_s,
                     "vram_hit_rate": metrics.cache_stats.vram_hit_rate(),
                     "ram_used_bytes": metrics.cache_stats.ram_used_bytes,
-                    "gpu_active": metrics.gpu_active
+                    "gpu_active": metrics.gpu_active,
+                    "cancelled": was_cancelled
                 }
             }))
             .into_response()
         }
+        Ok(Err(msg)) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": { "message": msg } })),
+        )
+            .into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({ "error": { "message": e.to_string() } })),
@@ -925,31 +1191,65 @@ async fn anthropic_messages_handler(
     State(state): State<AppState>,
     Json(req): Json<AnthropicMessageReq>,
 ) -> Response {
-    let mut guard = state.engine.lock().await;
-    let Some(eng) = guard.as_mut() else {
-        return (
-            StatusCode::SERVICE_UNAVAILABLE,
-            Json(serde_json::json!({
-                "type": "error",
-                "error": {
-                    "type": "overloaded_error",
-                    "message": "No GGUF model loaded. Load a model from Gravel Desktop or pass --model."
-                }
-            })),
-        )
-            .into_response();
+    let family = {
+        let guard = state.engine.lock().await;
+        let Some(eng) = guard.as_ref() else {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(serde_json::json!({
+                    "type": "error",
+                    "error": {
+                        "type": "overloaded_error",
+                        "message": "No GGUF model loaded. Load a model from Gravel Desktop or pass --model."
+                    }
+                })),
+            )
+                .into_response();
+        };
+        eng.config.family
     };
 
-    let prompt = format_chat_prompt(&req.messages, req.system.as_deref(), eng.config.family);
+    let prompt = format_chat_prompt(&req.messages, req.system.as_deref(), family, None);
     let params = SamplingParams {
         temperature: req.temperature.unwrap_or(0.7),
         max_tokens: req.max_tokens.unwrap_or(512),
         ..Default::default()
     };
-    let model_name = req.model.unwrap_or_else(|| eng.config.name.clone());
 
-    match eng.generate(&prompt, &params, |_| true) {
-        Ok((raw, metrics)) => {
+    state.active_cancel.store(false, Ordering::SeqCst);
+
+    let engine_arc = Arc::clone(&state.engine);
+    let cancel_arc = Arc::clone(&state.active_cancel);
+    let gen_arc = Arc::clone(&state.active_generating);
+    let snap_arc = Arc::clone(&state.status_snapshot);
+    let req_model = req.model.clone();
+
+    let joined = tokio::task::spawn_blocking(move || {
+        gen_arc.store(true, Ordering::SeqCst);
+        let _gen_guard = GeneratingGuard(Arc::clone(&gen_arc));
+
+        let mut guard = engine_arc.blocking_lock();
+        let Some(eng) = guard.as_mut() else {
+            return Err("No GGUF model loaded.".to_string());
+        };
+        let model_name = req_model.unwrap_or_else(|| eng.config.name.clone());
+        let res = eng
+            .generate_cancellable(
+                &prompt,
+                &params,
+                Some(Arc::clone(&cancel_arc)),
+                |_| !cancel_arc.load(Ordering::Relaxed),
+            )
+            .map_err(|e| e.to_string());
+        if let Ok(mut cached) = snap_arc.write() {
+            *cached = ModelStatusSnapshot::from_engine(eng);
+        }
+        res.map(|(raw, metrics)| (model_name, raw, metrics))
+    })
+    .await;
+
+    match joined {
+        Ok(Ok((model_name, raw, metrics))) => {
             let parsed = parse_assistant_output(&raw);
             let mut content_blocks = Vec::new();
             if let Some(thinking) = parsed.reasoning {
@@ -978,6 +1278,14 @@ async fn anthropic_messages_handler(
             }))
             .into_response()
         }
+        Ok(Err(msg)) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({
+                "type": "error",
+                "error": { "type": "api_error", "message": msg }
+            })),
+        )
+            .into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({
@@ -994,4 +1302,116 @@ fn unix_ts() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gravel_models::ModelFamily;
+
+    #[test]
+    fn strip_thinking_blocks_removes_closed_and_unclosed_tags() {
+        let s1 = "<think>long reasoning trace</think>\nParis is the capital of France.";
+        assert_eq!(strip_thinking_blocks(s1), "Paris is the capital of France.");
+
+        let s2 = "<|thought|>step 1\nstep 2</|thought|>Final answer.";
+        assert_eq!(strip_thinking_blocks(s2), "Final answer.");
+
+        let s3 = "<|thought|>step 1<|/thought|>Done.";
+        assert_eq!(strip_thinking_blocks(s3), "Done.");
+
+        let s4 = "Prefix <think>first</think> middle <think>aborted trace...";
+        assert_eq!(strip_thinking_blocks(s4), "Prefix  middle");
+    }
+
+    #[test]
+    fn format_chat_prompt_strips_prior_assistant_thinking_and_handles_instant_mode() {
+        let msgs = vec![
+            ChatMessage {
+                role: "user".into(),
+                content: "Explain <think> tags".into(),
+            },
+            ChatMessage {
+                role: "assistant".into(),
+                content: "<think>secret internal monologue</think>\nThey wrap reasoning.".into(),
+            },
+            ChatMessage {
+                role: "user".into(),
+                content: "What is 2+2?".into(),
+            },
+        ];
+
+        let flint_instant = format_chat_prompt(&msgs, None, ModelFamily::Flint, Some("instant"));
+        assert!(flint_instant.contains("<|user|>Explain <think> tags"));
+        assert!(!flint_instant.contains("secret internal monologue"));
+        assert!(flint_instant.contains("<|assistant|>They wrap reasoning."));
+        assert!(flint_instant.ends_with("<|assistant|><think></think>\n"));
+
+        let flint_balanced = format_chat_prompt(&msgs, None, ModelFamily::Flint, Some("balanced"));
+        assert!(flint_balanced.ends_with("<|assistant|>"));
+        assert!(!flint_balanced.ends_with("<think></think>\n"));
+
+        let generic_instant =
+            format_chat_prompt(&msgs, None, ModelFamily::GenericMoe, Some("instant"));
+        assert!(!generic_instant.contains("secret internal monologue"));
+        assert!(generic_instant.ends_with("<|im_start|>assistant\n<think></think>\n"));
+    }
+
+    #[test]
+    fn is_currently_thinking_tracks_streaming_boundaries() {
+        assert!(!is_currently_thinking("Hello world"));
+        assert!(is_currently_thinking("<think>working on it"));
+        assert!(!is_currently_thinking("<think>done</think>\nParis"));
+        assert!(is_currently_thinking("<|thought|>analyzing"));
+        assert!(!is_currently_thinking("<|thought|>done</|thought|>Result"));
+        assert!(!is_currently_thinking("<|thought|>done<|/thought|>Result"));
+        assert!(is_currently_thinking("<think>a</think>ok<think>second"));
+    }
+
+    #[test]
+    fn legacy_settings_json_deserializes_with_default_thinking_mode() {
+        let legacy = r#"{
+            "models_dir": "C:\\models",
+            "extra_scan_dirs": [],
+            "hf_token": "",
+            "default_ram_cap_gb": 2.0,
+            "default_context_length": 32768,
+            "use_direct_io": true,
+            "prefer_gpu": true
+        }"#;
+        let parsed: DesktopSettings = serde_json::from_str(legacy).expect("legacy settings parse");
+        assert_eq!(parsed.thinking_mode, "balanced");
+    }
+
+    #[tokio::test]
+    async fn stop_and_status_endpoints_respond_cleanly() {
+        let app = build_router(None, None, 2 * 1024 * 1024 * 1024);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind ephemeral port");
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let base = format!("http://{addr}");
+        let status_body: serde_json::Value = tokio::task::spawn_blocking({
+            let url = format!("{base}/api/status");
+            move || ureq::get(&url).call().unwrap().into_json().unwrap()
+        })
+        .await
+        .unwrap();
+        assert_eq!(status_body["engine"], "gravel-engine");
+        assert_eq!(status_body["generating"], false);
+
+        let stop_body: serde_json::Value = tokio::task::spawn_blocking({
+            let url = format!("{base}/api/chat/stop");
+            move || ureq::post(&url).call().unwrap().into_json().unwrap()
+        })
+        .await
+        .unwrap();
+        assert_eq!(stop_body["cancelled"], true);
+
+        server_task.abort();
+    }
 }

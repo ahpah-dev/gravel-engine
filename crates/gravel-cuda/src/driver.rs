@@ -1,5 +1,7 @@
+use std::cell::Cell;
 use std::ffi::{c_char, c_int, c_uint, c_void, CString};
 use std::ptr;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use gravel_core::{GpuProfile, GravelError, Result};
@@ -28,7 +30,6 @@ const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR: c_int = 76;
 
 const CU_STREAM_NON_BLOCKING: c_uint = 1;
 const CU_MEMHOSTALLOC_PORTABLE: c_uint = 1;
-const CU_MEMHOSTALLOC_WRITECOMBINED: c_uint = 4;
 
 fn cu_check(res: CuResult, op: &str) -> Result<()> {
     if res == CUDA_SUCCESS {
@@ -66,7 +67,6 @@ pub struct CudaDriver {
     cu_memcpy_d_to_h: unsafe extern "C" fn(*mut c_void, CuDevicePtr, usize) -> CuResult,
     cu_memcpy_h_to_d_async:
         unsafe extern "C" fn(CuDevicePtr, *const c_void, usize, CuStream) -> CuResult,
-    #[allow(dead_code)]
     cu_memcpy_d_to_h_async:
         unsafe extern "C" fn(*mut c_void, CuDevicePtr, usize, CuStream) -> CuResult,
     cu_stream_create: unsafe extern "C" fn(*mut CuStream, c_uint) -> CuResult,
@@ -251,11 +251,18 @@ impl CudaDriver {
     }
 }
 
+static NEXT_CTX_ID: AtomicU64 = AtomicU64::new(1);
+
+thread_local! {
+    static BOUND_CTX_ID: Cell<u64> = const { Cell::new(0) };
+}
+
 /// Reference-counted CUDA context handle ensuring `cuCtxDestroy` runs ONLY after all
 /// `DeviceBuffer`s, `PinnedHostBuffer`s, streams, and modules referencing this context are dropped.
 struct CudaContextHandle {
     drv: Arc<CudaDriver>,
     ctx: CuContext,
+    id: u64,
 }
 
 unsafe impl Send for CudaContextHandle {}
@@ -264,16 +271,26 @@ unsafe impl Sync for CudaContextHandle {}
 impl CudaContextHandle {
     #[inline]
     fn bind(&self) -> Result<()> {
+        if BOUND_CTX_ID.with(|c| c.get()) == self.id {
+            return Ok(());
+        }
         cu_check(
             unsafe { (self.drv.cu_ctx_set_current)(self.ctx) },
             "cuCtxSetCurrent",
-        )
+        )?;
+        BOUND_CTX_ID.with(|c| c.set(self.id));
+        Ok(())
     }
 }
 
 impl Drop for CudaContextHandle {
     fn drop(&mut self) {
         if !self.ctx.is_null() {
+            BOUND_CTX_ID.with(|c| {
+                if c.get() == self.id {
+                    c.set(0);
+                }
+            });
             unsafe {
                 let _ = (self.drv.cu_ctx_destroy)(self.ctx);
             }
@@ -292,12 +309,20 @@ pub struct BlackwellRuntime {
     pub profile: GpuProfile,
 
     fn_nvfp4_gemv: CuFunction,
+    fn_nvfp4_gemv_scaled: CuFunction,
+    fn_nvfp4_gate_up_swiglu: CuFunction,
     fn_q8_0_gemv: CuFunction,
+    fn_q8_0_gemv_scaled: CuFunction,
     fn_q4_0_gemv: CuFunction,
+    fn_q4_0_gemv_scaled: CuFunction,
     fn_f32_gemv: CuFunction,
+    fn_f32_gemv_scaled: CuFunction,
     fn_rmsnorm: CuFunction,
     fn_swiglu: CuFunction,
+    fn_geglu: CuFunction,
     fn_axpy: CuFunction,
+    fn_zero_f32: CuFunction,
+    fn_add_f32: CuFunction,
     fn_bw_copy: CuFunction,
 }
 
@@ -374,17 +399,28 @@ impl BlackwellRuntime {
         };
 
         let fn_nvfp4_gemv = get_fn("gravel_nvfp4_gemv")?;
+        let fn_nvfp4_gemv_scaled = get_fn("gravel_nvfp4_gemv_scaled")?;
+        let fn_nvfp4_gate_up_swiglu = get_fn("gravel_nvfp4_gate_up_swiglu")?;
         let fn_q8_0_gemv = get_fn("gravel_q8_0_gemv")?;
+        let fn_q8_0_gemv_scaled = get_fn("gravel_q8_0_gemv_scaled")?;
         let fn_q4_0_gemv = get_fn("gravel_q4_0_gemv")?;
+        let fn_q4_0_gemv_scaled = get_fn("gravel_q4_0_gemv_scaled")?;
         let fn_f32_gemv = get_fn("gravel_f32_gemv")?;
+        let fn_f32_gemv_scaled = get_fn("gravel_f32_gemv_scaled")?;
         let fn_rmsnorm = get_fn("gravel_rmsnorm")?;
         let fn_swiglu = get_fn("gravel_swiglu")?;
+        let fn_geglu = get_fn("gravel_geglu")?;
         let fn_axpy = get_fn("gravel_axpy")?;
+        let fn_zero_f32 = get_fn("gravel_zero_f32")?;
+        let fn_add_f32 = get_fn("gravel_add_f32")?;
         let fn_bw_copy = get_fn("gravel_bw_copy")?;
 
+        let ctx_id = NEXT_CTX_ID.fetch_add(1, Ordering::Relaxed);
+        BOUND_CTX_ID.with(|c| c.set(ctx_id));
         let ctx_handle = Arc::new(CudaContextHandle {
             drv: Arc::clone(&drv),
             ctx,
+            id: ctx_id,
         });
 
         Ok(Self {
@@ -395,12 +431,20 @@ impl BlackwellRuntime {
             dma_stream,
             profile,
             fn_nvfp4_gemv,
+            fn_nvfp4_gemv_scaled,
+            fn_nvfp4_gate_up_swiglu,
             fn_q8_0_gemv,
+            fn_q8_0_gemv_scaled,
             fn_q4_0_gemv,
+            fn_q4_0_gemv_scaled,
             fn_f32_gemv,
+            fn_f32_gemv_scaled,
             fn_rmsnorm,
             fn_swiglu,
+            fn_geglu,
             fn_axpy,
+            fn_zero_f32,
+            fn_add_f32,
             fn_bw_copy,
         })
     }
@@ -429,6 +473,7 @@ impl BlackwellRuntime {
             ctx_handle: Arc::clone(&self.ctx_handle),
             ptr,
             len: bytes,
+            owns_mem: true,
         })
     }
 
@@ -440,7 +485,7 @@ impl BlackwellRuntime {
                 (self.drv.cu_mem_host_alloc)(
                     &mut ptr,
                     bytes.max(4),
-                    CU_MEMHOSTALLOC_PORTABLE | CU_MEMHOSTALLOC_WRITECOMBINED,
+                    CU_MEMHOSTALLOC_PORTABLE,
                 )
             },
             "cuMemHostAlloc",
@@ -497,6 +542,70 @@ impl BlackwellRuntime {
         self.upload(dst, byte_slice)
     }
 
+    /// Asynchronously upload `count` f32 values from a page-locked `PinnedHostBuffer`
+    /// to `dst` on `self.compute_stream` (zero host stall, ordered with subsequent kernels).
+    pub fn upload_f32_compute_async(
+        &self,
+        dst: &DeviceBuffer,
+        pinned: &PinnedHostBuffer,
+        count: usize,
+    ) -> Result<()> {
+        let bytes = count * std::mem::size_of::<f32>();
+        if bytes == 0 {
+            return Ok(());
+        }
+        if bytes > pinned.len || bytes > dst.len {
+            return Err(GravelError::Config(format!(
+                "upload_f32_compute_async out of bounds: bytes={bytes}, pinned={}, dst={}",
+                pinned.len, dst.len
+            )));
+        }
+        self.bind_current()?;
+        cu_check(
+            unsafe {
+                (self.drv.cu_memcpy_h_to_d_async)(
+                    dst.ptr,
+                    pinned.ptr as *const c_void,
+                    bytes,
+                    self.compute_stream,
+                )
+            },
+            "cuMemcpyHtoDAsync(compute)",
+        )
+    }
+
+    /// Asynchronously download `count` f32 values from `src` into a page-locked
+    /// `PinnedHostBuffer` on `self.compute_stream` (caller calls `sync_compute()` before reading).
+    pub fn download_f32_compute_async(
+        &self,
+        src: &DeviceBuffer,
+        pinned: &mut PinnedHostBuffer,
+        count: usize,
+    ) -> Result<()> {
+        let bytes = count * std::mem::size_of::<f32>();
+        if bytes == 0 {
+            return Ok(());
+        }
+        if bytes > pinned.len || bytes > src.len {
+            return Err(GravelError::Config(format!(
+                "download_f32_compute_async out of bounds: bytes={bytes}, pinned={}, src={}",
+                pinned.len, src.len
+            )));
+        }
+        self.bind_current()?;
+        cu_check(
+            unsafe {
+                (self.drv.cu_memcpy_d_to_h_async)(
+                    pinned.ptr as *mut c_void,
+                    src.ptr,
+                    bytes,
+                    self.compute_stream,
+                )
+            },
+            "cuMemcpyDtoHAsync(compute)",
+        )
+    }
+
     pub fn sync_compute(&self) -> Result<()> {
         self.bind_current()?;
         cu_check(unsafe { (self.drv.cu_stream_synchronize)(self.compute_stream) }, "sync_compute")
@@ -512,7 +621,7 @@ impl BlackwellRuntime {
         cu_check(unsafe { (self.drv.cu_ctx_synchronize)() }, "cuCtxSynchronize")
     }
 
-    /// Launch Blackwell NVFP4 GEMV on `compute_stream`.
+    /// Launch Blackwell NVFP4 GEMV on `compute_stream` (4 warps/block = 128 threads).
     pub fn launch_nvfp4_gemv(
         &self,
         w: &DeviceBuffer,
@@ -521,6 +630,9 @@ impl BlackwellRuntime {
         rows: u32,
         cols: u32,
     ) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
         self.bind_current()?;
         let mut w_ptr = w.ptr;
         let mut x_ptr = x.ptr;
@@ -534,12 +646,13 @@ impl BlackwellRuntime {
             &mut r as *mut _ as *mut c_void,
             &mut c as *mut _ as *mut c_void,
         ];
+        let blocks = rows.div_ceil(4);
         cu_check(
             unsafe {
                 (self.drv.cu_launch_kernel)(
                     self.fn_nvfp4_gemv,
-                    rows, 1, 1,
-                    32, 1, 1,
+                    blocks, 1, 1,
+                    128, 1, 1,
                     0,
                     self.compute_stream,
                     params.as_mut_ptr(),
@@ -550,7 +663,106 @@ impl BlackwellRuntime {
         )
     }
 
-    /// Launch GGUF Q8_0 GEMV on `compute_stream`.
+    /// Launch scaled Blackwell NVFP4 GEMV (`y[row] = scale * dot(W[row], x)`) on `compute_stream`.
+    pub fn launch_nvfp4_gemv_scaled(
+        &self,
+        w: &DeviceBuffer,
+        x: &DeviceBuffer,
+        y: &DeviceBuffer,
+        rows: u32,
+        cols: u32,
+        scale: f32,
+    ) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        self.bind_current()?;
+        let mut w_ptr = w.ptr;
+        let mut x_ptr = x.ptr;
+        let mut y_ptr = y.ptr;
+        let mut r = rows;
+        let mut c = cols;
+        let mut s = scale;
+        let mut params: [*mut c_void; 6] = [
+            &mut w_ptr as *mut _ as *mut c_void,
+            &mut x_ptr as *mut _ as *mut c_void,
+            &mut y_ptr as *mut _ as *mut c_void,
+            &mut r as *mut _ as *mut c_void,
+            &mut c as *mut _ as *mut c_void,
+            &mut s as *mut _ as *mut c_void,
+        ];
+        let blocks = rows.div_ceil(4);
+        cu_check(
+            unsafe {
+                (self.drv.cu_launch_kernel)(
+                    self.fn_nvfp4_gemv_scaled,
+                    blocks, 1, 1,
+                    128, 1, 1,
+                    0,
+                    self.compute_stream,
+                    params.as_mut_ptr(),
+                    ptr::null_mut(),
+                )
+            },
+            "launch_nvfp4_gemv_scaled",
+        )
+    }
+
+    /// Launch fused NVFP4 Gate+Up GEMV + scaled SwiGLU on `compute_stream`:
+    /// `out[row] = SiLU(scale_gate * (W_gate * x)) * (scale_up * (W_up * x))`
+    /// in a single kernel launch with zero intermediate GDDR7 writes.
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_nvfp4_gate_up_swiglu(
+        &self,
+        w_gate: &DeviceBuffer,
+        w_up: &DeviceBuffer,
+        x: &DeviceBuffer,
+        out: &DeviceBuffer,
+        rows: u32,
+        cols: u32,
+        scale_gate: f32,
+        scale_up: f32,
+    ) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        self.bind_current()?;
+        let mut wg_ptr = w_gate.ptr;
+        let mut wu_ptr = w_up.ptr;
+        let mut x_ptr = x.ptr;
+        let mut o_ptr = out.ptr;
+        let mut r = rows;
+        let mut c = cols;
+        let mut sg = scale_gate;
+        let mut su = scale_up;
+        let mut params: [*mut c_void; 8] = [
+            &mut wg_ptr as *mut _ as *mut c_void,
+            &mut wu_ptr as *mut _ as *mut c_void,
+            &mut x_ptr as *mut _ as *mut c_void,
+            &mut o_ptr as *mut _ as *mut c_void,
+            &mut r as *mut _ as *mut c_void,
+            &mut c as *mut _ as *mut c_void,
+            &mut sg as *mut _ as *mut c_void,
+            &mut su as *mut _ as *mut c_void,
+        ];
+        let blocks = rows.div_ceil(4);
+        cu_check(
+            unsafe {
+                (self.drv.cu_launch_kernel)(
+                    self.fn_nvfp4_gate_up_swiglu,
+                    blocks, 1, 1,
+                    128, 1, 1,
+                    0,
+                    self.compute_stream,
+                    params.as_mut_ptr(),
+                    ptr::null_mut(),
+                )
+            },
+            "launch_nvfp4_gate_up_swiglu",
+        )
+    }
+
+    /// Launch GGUF Q8_0 GEMV on `compute_stream` (4 warps/block = 128 threads).
     pub fn launch_q8_0_gemv(
         &self,
         w: &DeviceBuffer,
@@ -559,6 +771,9 @@ impl BlackwellRuntime {
         rows: u32,
         cols: u32,
     ) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
         self.bind_current()?;
         let mut w_ptr = w.ptr;
         let mut x_ptr = x.ptr;
@@ -572,12 +787,13 @@ impl BlackwellRuntime {
             &mut r as *mut _ as *mut c_void,
             &mut c as *mut _ as *mut c_void,
         ];
+        let blocks = rows.div_ceil(4);
         cu_check(
             unsafe {
                 (self.drv.cu_launch_kernel)(
                     self.fn_q8_0_gemv,
-                    rows, 1, 1,
-                    32, 1, 1,
+                    blocks, 1, 1,
+                    128, 1, 1,
                     0,
                     self.compute_stream,
                     params.as_mut_ptr(),
@@ -588,7 +804,52 @@ impl BlackwellRuntime {
         )
     }
 
-    /// Launch GGUF Q4_0 GEMV on `compute_stream`.
+    /// Launch scaled GGUF Q8_0 GEMV (`y[row] = scale * dot(W[row], x)`) on `compute_stream`.
+    pub fn launch_q8_0_gemv_scaled(
+        &self,
+        w: &DeviceBuffer,
+        x: &DeviceBuffer,
+        y: &DeviceBuffer,
+        rows: u32,
+        cols: u32,
+        scale: f32,
+    ) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        self.bind_current()?;
+        let mut w_ptr = w.ptr;
+        let mut x_ptr = x.ptr;
+        let mut y_ptr = y.ptr;
+        let mut r = rows;
+        let mut c = cols;
+        let mut s = scale;
+        let mut params: [*mut c_void; 6] = [
+            &mut w_ptr as *mut _ as *mut c_void,
+            &mut x_ptr as *mut _ as *mut c_void,
+            &mut y_ptr as *mut _ as *mut c_void,
+            &mut r as *mut _ as *mut c_void,
+            &mut c as *mut _ as *mut c_void,
+            &mut s as *mut _ as *mut c_void,
+        ];
+        let blocks = rows.div_ceil(4);
+        cu_check(
+            unsafe {
+                (self.drv.cu_launch_kernel)(
+                    self.fn_q8_0_gemv_scaled,
+                    blocks, 1, 1,
+                    128, 1, 1,
+                    0,
+                    self.compute_stream,
+                    params.as_mut_ptr(),
+                    ptr::null_mut(),
+                )
+            },
+            "launch_q8_0_gemv_scaled",
+        )
+    }
+
+    /// Launch GGUF Q4_0 GEMV on `compute_stream` (4 warps/block = 128 threads).
     pub fn launch_q4_0_gemv(
         &self,
         w: &DeviceBuffer,
@@ -597,6 +858,9 @@ impl BlackwellRuntime {
         rows: u32,
         cols: u32,
     ) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
         self.bind_current()?;
         let mut w_ptr = w.ptr;
         let mut x_ptr = x.ptr;
@@ -610,12 +874,13 @@ impl BlackwellRuntime {
             &mut r as *mut _ as *mut c_void,
             &mut c as *mut _ as *mut c_void,
         ];
+        let blocks = rows.div_ceil(4);
         cu_check(
             unsafe {
                 (self.drv.cu_launch_kernel)(
                     self.fn_q4_0_gemv,
-                    rows, 1, 1,
-                    32, 1, 1,
+                    blocks, 1, 1,
+                    128, 1, 1,
                     0,
                     self.compute_stream,
                     params.as_mut_ptr(),
@@ -626,7 +891,52 @@ impl BlackwellRuntime {
         )
     }
 
-    /// Launch FP32 GEMV on `compute_stream`.
+    /// Launch scaled GGUF Q4_0 GEMV (`y[row] = scale * dot(W[row], x)`) on `compute_stream`.
+    pub fn launch_q4_0_gemv_scaled(
+        &self,
+        w: &DeviceBuffer,
+        x: &DeviceBuffer,
+        y: &DeviceBuffer,
+        rows: u32,
+        cols: u32,
+        scale: f32,
+    ) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        self.bind_current()?;
+        let mut w_ptr = w.ptr;
+        let mut x_ptr = x.ptr;
+        let mut y_ptr = y.ptr;
+        let mut r = rows;
+        let mut c = cols;
+        let mut s = scale;
+        let mut params: [*mut c_void; 6] = [
+            &mut w_ptr as *mut _ as *mut c_void,
+            &mut x_ptr as *mut _ as *mut c_void,
+            &mut y_ptr as *mut _ as *mut c_void,
+            &mut r as *mut _ as *mut c_void,
+            &mut c as *mut _ as *mut c_void,
+            &mut s as *mut _ as *mut c_void,
+        ];
+        let blocks = rows.div_ceil(4);
+        cu_check(
+            unsafe {
+                (self.drv.cu_launch_kernel)(
+                    self.fn_q4_0_gemv_scaled,
+                    blocks, 1, 1,
+                    128, 1, 1,
+                    0,
+                    self.compute_stream,
+                    params.as_mut_ptr(),
+                    ptr::null_mut(),
+                )
+            },
+            "launch_q4_0_gemv_scaled",
+        )
+    }
+
+    /// Launch FP32 GEMV on `compute_stream` (4 warps/block = 128 threads).
     pub fn launch_f32_gemv(
         &self,
         w: &DeviceBuffer,
@@ -635,6 +945,9 @@ impl BlackwellRuntime {
         rows: u32,
         cols: u32,
     ) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
         self.bind_current()?;
         let mut w_ptr = w.ptr;
         let mut x_ptr = x.ptr;
@@ -648,12 +961,13 @@ impl BlackwellRuntime {
             &mut r as *mut _ as *mut c_void,
             &mut c as *mut _ as *mut c_void,
         ];
+        let blocks = rows.div_ceil(4);
         cu_check(
             unsafe {
                 (self.drv.cu_launch_kernel)(
                     self.fn_f32_gemv,
-                    rows, 1, 1,
-                    32, 1, 1,
+                    blocks, 1, 1,
+                    128, 1, 1,
                     0,
                     self.compute_stream,
                     params.as_mut_ptr(),
@@ -661,6 +975,51 @@ impl BlackwellRuntime {
                 )
             },
             "launch_f32_gemv",
+        )
+    }
+
+    /// Launch scaled FP32 GEMV (`y[row] = scale * dot(W[row], x)`) on `compute_stream`.
+    pub fn launch_f32_gemv_scaled(
+        &self,
+        w: &DeviceBuffer,
+        x: &DeviceBuffer,
+        y: &DeviceBuffer,
+        rows: u32,
+        cols: u32,
+        scale: f32,
+    ) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        self.bind_current()?;
+        let mut w_ptr = w.ptr;
+        let mut x_ptr = x.ptr;
+        let mut y_ptr = y.ptr;
+        let mut r = rows;
+        let mut c = cols;
+        let mut s = scale;
+        let mut params: [*mut c_void; 6] = [
+            &mut w_ptr as *mut _ as *mut c_void,
+            &mut x_ptr as *mut _ as *mut c_void,
+            &mut y_ptr as *mut _ as *mut c_void,
+            &mut r as *mut _ as *mut c_void,
+            &mut c as *mut _ as *mut c_void,
+            &mut s as *mut _ as *mut c_void,
+        ];
+        let blocks = rows.div_ceil(4);
+        cu_check(
+            unsafe {
+                (self.drv.cu_launch_kernel)(
+                    self.fn_f32_gemv_scaled,
+                    blocks, 1, 1,
+                    128, 1, 1,
+                    0,
+                    self.compute_stream,
+                    params.as_mut_ptr(),
+                    ptr::null_mut(),
+                )
+            },
+            "launch_f32_gemv_scaled",
         )
     }
 
@@ -713,6 +1072,9 @@ impl BlackwellRuntime {
         out: &DeviceBuffer,
         n: u32,
     ) -> Result<()> {
+        if n == 0 {
+            return Ok(());
+        }
         self.bind_current()?;
         let mut g_ptr = gate.ptr;
         let mut u_ptr = up.ptr;
@@ -742,6 +1104,46 @@ impl BlackwellRuntime {
         )
     }
 
+    /// Launch fused GeGLU (`out[i] = gelu_tanh(gate[i]) * up[i]`) on `compute_stream`.
+    pub fn launch_geglu(
+        &self,
+        gate: &DeviceBuffer,
+        up: &DeviceBuffer,
+        out: &DeviceBuffer,
+        n: u32,
+    ) -> Result<()> {
+        if n == 0 {
+            return Ok(());
+        }
+        self.bind_current()?;
+        let mut g_ptr = gate.ptr;
+        let mut u_ptr = up.ptr;
+        let mut o_ptr = out.ptr;
+        let mut n_val = n;
+        let mut params: [*mut c_void; 4] = [
+            &mut g_ptr as *mut _ as *mut c_void,
+            &mut u_ptr as *mut _ as *mut c_void,
+            &mut o_ptr as *mut _ as *mut c_void,
+            &mut n_val as *mut _ as *mut c_void,
+        ];
+        let threads = 256u32;
+        let blocks = n.div_ceil(threads);
+        cu_check(
+            unsafe {
+                (self.drv.cu_launch_kernel)(
+                    self.fn_geglu,
+                    blocks, 1, 1,
+                    threads, 1, 1,
+                    0,
+                    self.compute_stream,
+                    params.as_mut_ptr(),
+                    ptr::null_mut(),
+                )
+            },
+            "launch_geglu",
+        )
+    }
+
     /// Launch weighted AXPY (`dst += alpha * src`) on `compute_stream`.
     pub fn launch_axpy(
         &self,
@@ -750,6 +1152,9 @@ impl BlackwellRuntime {
         alpha: f32,
         n: u32,
     ) -> Result<()> {
+        if n == 0 {
+            return Ok(());
+        }
         self.bind_current()?;
         let mut d_ptr = dst.ptr;
         let mut s_ptr = src.ptr;
@@ -776,6 +1181,73 @@ impl BlackwellRuntime {
                 )
             },
             "launch_axpy",
+        )
+    }
+
+    /// Launch fast GPU FP32 zero-fill (`dst[i] = 0.0`) on `compute_stream`.
+    pub fn launch_zero_f32(&self, dst: &DeviceBuffer, n: u32) -> Result<()> {
+        if n == 0 {
+            return Ok(());
+        }
+        self.bind_current()?;
+        let mut d_ptr = dst.ptr;
+        let mut n_val = n;
+        let mut params: [*mut c_void; 2] = [
+            &mut d_ptr as *mut _ as *mut c_void,
+            &mut n_val as *mut _ as *mut c_void,
+        ];
+        let threads = 256u32;
+        let blocks = n.div_ceil(threads);
+        cu_check(
+            unsafe {
+                (self.drv.cu_launch_kernel)(
+                    self.fn_zero_f32,
+                    blocks, 1, 1,
+                    threads, 1, 1,
+                    0,
+                    self.compute_stream,
+                    params.as_mut_ptr(),
+                    ptr::null_mut(),
+                )
+            },
+            "launch_zero_f32",
+        )
+    }
+
+    /// Launch elementwise FP32 add (`dst[i] += src[i]`) on `compute_stream`.
+    pub fn launch_add_f32(
+        &self,
+        dst: &DeviceBuffer,
+        src: &DeviceBuffer,
+        n: u32,
+    ) -> Result<()> {
+        if n == 0 {
+            return Ok(());
+        }
+        self.bind_current()?;
+        let mut d_ptr = dst.ptr;
+        let mut s_ptr = src.ptr;
+        let mut n_val = n;
+        let mut params: [*mut c_void; 3] = [
+            &mut d_ptr as *mut _ as *mut c_void,
+            &mut s_ptr as *mut _ as *mut c_void,
+            &mut n_val as *mut _ as *mut c_void,
+        ];
+        let threads = 256u32;
+        let blocks = n.div_ceil(threads);
+        cu_check(
+            unsafe {
+                (self.drv.cu_launch_kernel)(
+                    self.fn_add_f32,
+                    blocks, 1, 1,
+                    threads, 1, 1,
+                    0,
+                    self.compute_stream,
+                    params.as_mut_ptr(),
+                    ptr::null_mut(),
+                )
+            },
+            "launch_add_f32",
         )
     }
 
@@ -904,19 +1376,34 @@ impl Drop for BlackwellRuntime {
     }
 }
 
-/// Owned GPU VRAM allocation.
+/// Owned GPU VRAM allocation (or non-owning sub-view into a pre-allocated VRAM arena).
 pub struct DeviceBuffer {
     ctx_handle: Arc<CudaContextHandle>,
     pub ptr: CuDevicePtr,
     pub len: usize,
+    owns_mem: bool,
 }
 
 unsafe impl Send for DeviceBuffer {}
 unsafe impl Sync for DeviceBuffer {}
 
+impl DeviceBuffer {
+    /// Create a zero-cost non-owning sub-view into a pre-allocated VRAM slab.
+    /// Caller must ensure the parent `DeviceBuffer` outlives all sub-views.
+    pub fn sub_view(&self, byte_offset: usize, len: usize) -> Self {
+        debug_assert!(byte_offset.saturating_add(len) <= self.len);
+        Self {
+            ctx_handle: Arc::clone(&self.ctx_handle),
+            ptr: self.ptr + byte_offset as u64,
+            len,
+            owns_mem: false,
+        }
+    }
+}
+
 impl Drop for DeviceBuffer {
     fn drop(&mut self) {
-        if self.ptr != 0 {
+        if self.owns_mem && self.ptr != 0 {
             unsafe {
                 let _ = self.ctx_handle.bind();
                 let _ = (self.ctx_handle.drv.cu_mem_free)(self.ptr);
@@ -942,6 +1429,14 @@ impl PinnedHostBuffer {
 
     pub fn as_mut_slice(&mut self) -> &mut [u8] {
         unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }
+    }
+
+    pub fn as_f32_slice(&self) -> &[f32] {
+        unsafe { std::slice::from_raw_parts(self.ptr as *const f32, self.len / 4) }
+    }
+
+    pub fn as_mut_f32_slice(&mut self) -> &mut [f32] {
+        unsafe { std::slice::from_raw_parts_mut(self.ptr as *mut f32, self.len / 4) }
     }
 }
 
@@ -969,7 +1464,10 @@ pub struct BlackwellBenchResult {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gravel_core::{matvec_quantized_cpu, quantize_nvfp4, quantize_q4_0, quantize_q8_0, rmsnorm, silu, DType};
+    use gravel_core::{
+        dot_quantized_row, gelu_tanh, matvec_quantized_cpu, quantize_nvfp4, quantize_q4_0,
+        quantize_q8_0, rmsnorm, silu, DType,
+    };
 
     #[test]
     fn test_blackwell_cuda_kernels_against_cpu_oracle() {
@@ -977,7 +1475,8 @@ mod tests {
             eprintln!("Skipping GPU oracle test: no NVIDIA driver available");
             return;
         }
-        let rt = BlackwellRuntime::new(0).expect("BlackwellRuntime::new(0) should succeed when NVIDIA driver is present");
+        let rt = BlackwellRuntime::new(0)
+            .expect("BlackwellRuntime::new(0) should succeed when NVIDIA driver is present");
         eprintln!(
             "Running Gravel GPU oracle test on {} ({})",
             rt.profile.name,
@@ -1001,14 +1500,20 @@ mod tests {
         let d_y = rt.alloc_device(rows * 4).unwrap();
         rt.upload(&d_w, &w_nv).unwrap();
         rt.upload_f32(&d_x, &x).unwrap();
-        rt.launch_nvfp4_gemv(&d_w, &d_x, &d_y, rows as u32, cols as u32).unwrap();
+        rt.launch_nvfp4_gemv(&d_w, &d_x, &d_y, rows as u32, cols as u32)
+            .unwrap();
         rt.sync_compute().unwrap();
         let mut y_gpu = vec![0.0f32; rows];
         rt.download_f32(&d_y, &mut y_gpu).unwrap();
 
         for r in 0..rows {
             let diff = (y_cpu[r] - y_gpu[r]).abs();
-            assert!(diff < 1e-3, "NVFP4 GPU/CPU mismatch at row {r}: cpu={} gpu={}", y_cpu[r], y_gpu[r]);
+            assert!(
+                diff < 1e-3,
+                "NVFP4 GPU/CPU mismatch at row {r}: cpu={} gpu={}",
+                y_cpu[r],
+                y_gpu[r]
+            );
         }
 
         // 2. Q8_0 GEMV GPU vs CPU
@@ -1017,12 +1522,18 @@ mod tests {
         matvec_quantized_cpu(DType::Q8_0, &w_q8, rows, cols, &x, &mut y_q8_cpu).unwrap();
         let d_wq8 = rt.alloc_device(w_q8.len()).unwrap();
         rt.upload(&d_wq8, &w_q8).unwrap();
-        rt.launch_q8_0_gemv(&d_wq8, &d_x, &d_y, rows as u32, cols as u32).unwrap();
+        rt.launch_q8_0_gemv(&d_wq8, &d_x, &d_y, rows as u32, cols as u32)
+            .unwrap();
         rt.sync_compute().unwrap();
         rt.download_f32(&d_y, &mut y_gpu).unwrap();
         for r in 0..rows {
             let diff = (y_q8_cpu[r] - y_gpu[r]).abs();
-            assert!(diff < 1e-3, "Q8_0 GPU/CPU mismatch at row {r}: cpu={} gpu={}", y_q8_cpu[r], y_gpu[r]);
+            assert!(
+                diff < 1e-3,
+                "Q8_0 GPU/CPU mismatch at row {r}: cpu={} gpu={}",
+                y_q8_cpu[r],
+                y_gpu[r]
+            );
         }
 
         // 3. Q4_0 GEMV GPU vs CPU
@@ -1031,37 +1542,390 @@ mod tests {
         matvec_quantized_cpu(DType::Q4_0, &w_q4, rows, cols, &x, &mut y_q4_cpu).unwrap();
         let d_wq4 = rt.alloc_device(w_q4.len()).unwrap();
         rt.upload(&d_wq4, &w_q4).unwrap();
-        rt.launch_q4_0_gemv(&d_wq4, &d_x, &d_y, rows as u32, cols as u32).unwrap();
+        rt.launch_q4_0_gemv(&d_wq4, &d_x, &d_y, rows as u32, cols as u32)
+            .unwrap();
         rt.sync_compute().unwrap();
         rt.download_f32(&d_y, &mut y_gpu).unwrap();
         for r in 0..rows {
             let diff = (y_q4_cpu[r] - y_gpu[r]).abs();
-            assert!(diff < 1e-3, "Q4_0 GPU/CPU mismatch at row {r}: cpu={} gpu={}", y_q4_cpu[r], y_gpu[r]);
+            assert!(
+                diff < 1e-3,
+                "Q4_0 GPU/CPU mismatch at row {r}: cpu={} gpu={}",
+                y_q4_cpu[r],
+                y_gpu[r]
+            );
         }
 
-        // 4. RMSNorm (with Gemma 4 offset=1.0) GPU vs CPU
+        // 4. F32 GEMV GPU vs CPU
+        let mut y_f32_cpu = vec![0.0f32; rows];
+        for r in 0..rows {
+            let mut s = 0.0f32;
+            for c in 0..cols {
+                s += w[r * cols + c] * x[c];
+            }
+            y_f32_cpu[r] = s;
+        }
+        let d_wf32 = rt.alloc_device(w.len() * 4).unwrap();
+        rt.upload_f32(&d_wf32, &w).unwrap();
+        rt.launch_f32_gemv(&d_wf32, &d_x, &d_y, rows as u32, cols as u32)
+            .unwrap();
+        rt.sync_compute().unwrap();
+        rt.download_f32(&d_y, &mut y_gpu).unwrap();
+        for r in 0..rows {
+            assert!(
+                (y_f32_cpu[r] - y_gpu[r]).abs() < 1e-3,
+                "F32 GPU/CPU mismatch at row {r}: cpu={} gpu={}",
+                y_f32_cpu[r],
+                y_gpu[r]
+            );
+        }
+
+        // 5. RMSNorm (with Gemma 4 offset=1.0) GPU vs CPU
         let norm_w: Vec<f32> = (0..cols).map(|i| (i as f32) * 0.002).collect();
         let mut norm_cpu = vec![0.0f32; cols];
         rmsnorm(&x, &norm_w, 1e-6, 1.0, &mut norm_cpu);
         let d_nw = rt.alloc_device(cols * 4).unwrap();
         let d_nout = rt.alloc_device(cols * 4).unwrap();
         rt.upload_f32(&d_nw, &norm_w).unwrap();
-        rt.launch_rmsnorm(&d_x, &d_nw, &d_nout, cols as u32, 1e-6, 1.0).unwrap();
+        rt.launch_rmsnorm(&d_x, &d_nw, &d_nout, cols as u32, 1e-6, 1.0)
+            .unwrap();
         rt.sync_compute().unwrap();
         let mut norm_gpu = vec![0.0f32; cols];
         rt.download_f32(&d_nout, &mut norm_gpu).unwrap();
         for i in 0..cols {
-            assert!((norm_cpu[i] - norm_gpu[i]).abs() < 1e-3, "RMSNorm mismatch at {i}");
+            assert!(
+                (norm_cpu[i] - norm_gpu[i]).abs() < 1e-3,
+                "RMSNorm mismatch at {i}"
+            );
         }
 
-        // 5. SwiGLU GPU vs CPU
+        // 6. SwiGLU GPU vs CPU
         let mut swi_gpu = vec![0.0f32; cols];
         rt.launch_swiglu(&d_x, &d_nw, &d_nout, cols as u32).unwrap();
         rt.sync_compute().unwrap();
         rt.download_f32(&d_nout, &mut swi_gpu).unwrap();
         for i in 0..cols {
             let expected = silu(x[i]) * norm_w[i];
-            assert!((expected - swi_gpu[i]).abs() < 1e-3, "SwiGLU mismatch at {i}");
+            assert!(
+                (expected - swi_gpu[i]).abs() < 1e-3,
+                "SwiGLU mismatch at {i}: cpu={expected} gpu={}",
+                swi_gpu[i]
+            );
+        }
+
+        // 7. GeGLU GPU vs CPU (including wide negative/positive range)
+        let geglu_gate: Vec<f32> = (0..cols).map(|i| (i as f32 - 128.0) * 0.05).collect();
+        let d_gg = rt.alloc_device(cols * 4).unwrap();
+        rt.upload_f32(&d_gg, &geglu_gate).unwrap();
+        rt.launch_geglu(&d_gg, &d_nw, &d_nout, cols as u32).unwrap();
+        rt.sync_compute().unwrap();
+        let mut geglu_gpu = vec![0.0f32; cols];
+        rt.download_f32(&d_nout, &mut geglu_gpu).unwrap();
+        for i in 0..cols {
+            let expected = gelu_tanh(geglu_gate[i]) * norm_w[i];
+            assert!(
+                (expected - geglu_gpu[i]).abs() < 1e-3,
+                "GeGLU mismatch at {i}: cpu={expected} gpu={}",
+                geglu_gpu[i]
+            );
+        }
+
+        // 8. zero_f32, add_f32, and axpy GPU vs CPU
+        rt.launch_zero_f32(&d_nout, cols as u32).unwrap();
+        rt.sync_compute().unwrap();
+        let mut buf_gpu = vec![1.0f32; cols];
+        rt.download_f32(&d_nout, &mut buf_gpu).unwrap();
+        assert!(buf_gpu.iter().all(|&v| v == 0.0), "zero_f32 failed");
+
+        rt.launch_add_f32(&d_nout, &d_x, cols as u32).unwrap();
+        rt.launch_add_f32(&d_nout, &d_nw, cols as u32).unwrap();
+        rt.launch_axpy(&d_nout, &d_gg, -0.25, cols as u32).unwrap();
+        rt.sync_compute().unwrap();
+        rt.download_f32(&d_nout, &mut buf_gpu).unwrap();
+        for i in 0..cols {
+            let expected = x[i] + norm_w[i] - 0.25 * geglu_gate[i];
+            assert!(
+                (expected - buf_gpu[i]).abs() < 1e-3,
+                "add_f32/axpy mismatch at {i}: cpu={expected} gpu={}",
+                buf_gpu[i]
+            );
+        }
+    }
+
+    #[test]
+    fn test_scaled_gemvs_fused_gate_up_swiglu_and_all_shapes() {
+        let Ok(rt) = BlackwellRuntime::new(0) else {
+            return;
+        };
+
+        // Test aligned LLM dimensions (512, 2048, 6144) AND arbitrary non-multiples (17, 77, 517, 1029)
+        let shapes: &[(usize, usize)] = &[
+            (13, 17),
+            (19, 77),
+            (37, 512),
+            (29, 517),
+            (23, 1029),
+            (32, 2048),
+            (16, 6144),
+        ];
+        let scales = [1e-4f32, -0.375f32];
+
+        for &(rows, cols) in shapes {
+            let w: Vec<f32> = (0..rows * cols)
+                .map(|i| (((i * 7 + 3) % 29) as f32 - 14.0) * 0.05)
+                .collect();
+            let w_up: Vec<f32> = (0..rows * cols)
+                .map(|i| (((i * 11 + 5) % 31) as f32 - 15.0) * 0.05)
+                .collect();
+            let x: Vec<f32> = (0..cols)
+                .map(|i| (((i * 5 + 1) % 19) as f32 - 9.0) * 0.08)
+                .collect();
+
+            let d_x = rt.alloc_device(cols * 4).unwrap();
+            let d_y = rt.alloc_device(rows * 4).unwrap();
+            rt.upload_f32(&d_x, &x).unwrap();
+
+            // Encode row-by-row for arbitrary non-multiple cols (matches matvec_quantized_cpu layout)
+            let encode_rows = |dtype: DType, mat: &[f32]| -> Vec<u8> {
+                let mut out = Vec::new();
+                for r in 0..rows {
+                    let row = &mat[r * cols..(r + 1) * cols];
+                    match dtype {
+                        DType::NVFP4 => out.extend_from_slice(&quantize_nvfp4(row)),
+                        DType::Q8_0 => out.extend_from_slice(&quantize_q8_0(row)),
+                        DType::Q4_0 => out.extend_from_slice(&quantize_q4_0(row)),
+                        _ => unreachable!(),
+                    }
+                }
+                out
+            };
+
+            let w_nv = encode_rows(DType::NVFP4, &w);
+            let w_up_nv = encode_rows(DType::NVFP4, &w_up);
+            let w_q8 = encode_rows(DType::Q8_0, &w);
+            let w_q4 = encode_rows(DType::Q4_0, &w);
+
+            let d_nv = rt.alloc_device(w_nv.len()).unwrap();
+            let d_up_nv = rt.alloc_device(w_up_nv.len()).unwrap();
+            let d_q8 = rt.alloc_device(w_q8.len()).unwrap();
+            let d_q4 = rt.alloc_device(w_q4.len()).unwrap();
+            let d_f32 = rt.alloc_device(w.len() * 4).unwrap();
+            rt.upload(&d_nv, &w_nv).unwrap();
+            rt.upload(&d_up_nv, &w_up_nv).unwrap();
+            rt.upload(&d_q8, &w_q8).unwrap();
+            rt.upload(&d_q4, &w_q4).unwrap();
+            rt.upload_f32(&d_f32, &w).unwrap();
+
+            let mut cpu_nv = vec![0.0f32; rows];
+            let mut cpu_up_nv = vec![0.0f32; rows];
+            let mut cpu_q8 = vec![0.0f32; rows];
+            let mut cpu_q4 = vec![0.0f32; rows];
+            let mut cpu_f32 = vec![0.0f32; rows];
+            matvec_quantized_cpu(DType::NVFP4, &w_nv, rows, cols, &x, &mut cpu_nv).unwrap();
+            matvec_quantized_cpu(DType::NVFP4, &w_up_nv, rows, cols, &x, &mut cpu_up_nv).unwrap();
+            matvec_quantized_cpu(DType::Q8_0, &w_q8, rows, cols, &x, &mut cpu_q8).unwrap();
+            matvec_quantized_cpu(DType::Q4_0, &w_q4, rows, cols, &x, &mut cpu_q4).unwrap();
+            for r in 0..rows {
+                cpu_f32[r] = (0..cols).map(|c| w[r * cols + c] * x[c]).sum();
+            }
+
+            let mut y_gpu = vec![0.0f32; rows];
+            for &scale in &scales {
+                // NVFP4 scaled
+                rt.launch_nvfp4_gemv_scaled(&d_nv, &d_x, &d_y, rows as u32, cols as u32, scale)
+                    .unwrap();
+                rt.sync_compute().unwrap();
+                rt.download_f32(&d_y, &mut y_gpu).unwrap();
+                for r in 0..rows {
+                    let exp = cpu_nv[r] * scale;
+                    assert!(
+                        (exp - y_gpu[r]).abs() < 1e-3,
+                        "NVFP4 scaled mismatch ({rows}x{cols}, scale={scale}) row {r}: cpu={exp} gpu={}",
+                        y_gpu[r]
+                    );
+                }
+
+                // Q8_0 scaled
+                rt.launch_q8_0_gemv_scaled(&d_q8, &d_x, &d_y, rows as u32, cols as u32, scale)
+                    .unwrap();
+                rt.sync_compute().unwrap();
+                rt.download_f32(&d_y, &mut y_gpu).unwrap();
+                for r in 0..rows {
+                    let exp = cpu_q8[r] * scale;
+                    assert!(
+                        (exp - y_gpu[r]).abs() < 1e-3,
+                        "Q8_0 scaled mismatch ({rows}x{cols}, scale={scale}) row {r}: cpu={exp} gpu={}",
+                        y_gpu[r]
+                    );
+                }
+
+                // Q4_0 scaled
+                rt.launch_q4_0_gemv_scaled(&d_q4, &d_x, &d_y, rows as u32, cols as u32, scale)
+                    .unwrap();
+                rt.sync_compute().unwrap();
+                rt.download_f32(&d_y, &mut y_gpu).unwrap();
+                for r in 0..rows {
+                    let exp = cpu_q4[r] * scale;
+                    assert!(
+                        (exp - y_gpu[r]).abs() < 1e-3,
+                        "Q4_0 scaled mismatch ({rows}x{cols}, scale={scale}) row {r}: cpu={exp} gpu={}",
+                        y_gpu[r]
+                    );
+                }
+
+                // F32 scaled
+                rt.launch_f32_gemv_scaled(&d_f32, &d_x, &d_y, rows as u32, cols as u32, scale)
+                    .unwrap();
+                rt.sync_compute().unwrap();
+                rt.download_f32(&d_y, &mut y_gpu).unwrap();
+                for r in 0..rows {
+                    let exp = cpu_f32[r] * scale;
+                    assert!(
+                        (exp - y_gpu[r]).abs() < 1e-3,
+                        "F32 scaled mismatch ({rows}x{cols}, scale={scale}) row {r}: cpu={exp} gpu={}",
+                        y_gpu[r]
+                    );
+                }
+            }
+
+            // Fused NVFP4 Gate+Up+SwiGLU with two scale pairs (including scale=1e-4)
+            for &(sg, su) in &[(1e-4f32, 2.5e-4f32), (0.35f32, -0.45f32)] {
+                rt.launch_nvfp4_gate_up_swiglu(
+                    &d_nv,
+                    &d_up_nv,
+                    &d_x,
+                    &d_y,
+                    rows as u32,
+                    cols as u32,
+                    sg,
+                    su,
+                )
+                .unwrap();
+                rt.sync_compute().unwrap();
+                rt.download_f32(&d_y, &mut y_gpu).unwrap();
+                for r in 0..rows {
+                    let g = cpu_nv[r] * sg;
+                    let u = cpu_up_nv[r] * su;
+                    let exp = silu(g) * u;
+                    assert!(
+                        (exp - y_gpu[r]).abs() < 1e-3,
+                        "Fused gate_up_swiglu mismatch ({rows}x{cols}, sg={sg}, su={su}) row {r}: cpu={exp} gpu={}",
+                        y_gpu[r]
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_flint_lm_head_150144_rows_oracle() {
+        let Ok(rt) = BlackwellRuntime::new(0) else {
+            return;
+        };
+        let rows = 150144usize;
+        let cols = 2048usize;
+        let scale = 1e-4f32;
+
+        // Build deterministic compact pattern across all 150,144 rows (tiled from 16 distinct rows
+        // so host setup takes ~50ms while testing true 150,144-row GPU addressing & grid launch).
+        let x: Vec<f32> = (0..cols).map(|i| ((i % 13) as f32 - 6.0) * 0.1).collect();
+        let d_x = rt.alloc_device(cols * 4).unwrap();
+        let d_y = rt.alloc_device(rows * 4).unwrap();
+        rt.upload_f32(&d_x, &x).unwrap();
+
+        let make_pattern_rows = |dtype: DType| -> (Vec<u8>, usize) {
+            let row_bytes = dtype.bytes_for_elements(cols);
+            let mut tile = Vec::with_capacity(16 * row_bytes);
+            for t in 0..16usize {
+                let row_f32: Vec<f32> = (0..cols)
+                    .map(|c| ((((t * 31 + c * 7) % 23) as f32) - 11.0) * 0.06)
+                    .collect();
+                match dtype {
+                    DType::NVFP4 => tile.extend_from_slice(&quantize_nvfp4(&row_f32)),
+                    DType::Q8_0 => tile.extend_from_slice(&quantize_q8_0(&row_f32)),
+                    DType::Q4_0 => tile.extend_from_slice(&quantize_q4_0(&row_f32)),
+                    _ => unreachable!(),
+                }
+            }
+            let mut full = Vec::with_capacity(rows * row_bytes);
+            for r in 0..rows {
+                let t = r & 15;
+                full.extend_from_slice(&tile[t * row_bytes..(t + 1) * row_bytes]);
+            }
+            (full, row_bytes)
+        };
+
+        let check_rows = [0usize, 1, 2, 3, 4, 7, 15, 16, 1023, 65535, 65536, 100000, 150140, 150141, 150142, 150143];
+        let mut y_gpu = vec![0.0f32; rows];
+
+        for &dtype in &[DType::NVFP4, DType::Q8_0, DType::Q4_0] {
+            let (mat, row_bytes) = make_pattern_rows(dtype);
+            let d_w = rt.alloc_device(mat.len()).unwrap();
+            rt.upload(&d_w, &mat).unwrap();
+            match dtype {
+                DType::NVFP4 => rt.launch_nvfp4_gemv_scaled(&d_w, &d_x, &d_y, rows as u32, cols as u32, scale).unwrap(),
+                DType::Q8_0 => rt.launch_q8_0_gemv_scaled(&d_w, &d_x, &d_y, rows as u32, cols as u32, scale).unwrap(),
+                DType::Q4_0 => rt.launch_q4_0_gemv_scaled(&d_w, &d_x, &d_y, rows as u32, cols as u32, scale).unwrap(),
+                _ => unreachable!(),
+            }
+            rt.sync_compute().unwrap();
+            rt.download_f32(&d_y, &mut y_gpu).unwrap();
+
+            for &r in &check_rows {
+                let row_slice = &mat[r * row_bytes..(r + 1) * row_bytes];
+                let exp = dot_quantized_row(dtype, row_slice, &x).unwrap() * scale;
+                assert!(
+                    (exp - y_gpu[r]).abs() < 1e-3,
+                    "LM head 150144x2048 {:?} mismatch at row {r}: cpu={exp} gpu={}",
+                    dtype,
+                    y_gpu[r]
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_async_pinned_compute_staging() {
+        let Ok(rt) = BlackwellRuntime::new(0) else {
+            return;
+        };
+        let rows = 64usize;
+        let cols = 512usize;
+        let w: Vec<f32> = (0..rows * cols)
+            .map(|i| ((i % 17) as f32 - 8.0) * 0.05)
+            .collect();
+        let x: Vec<f32> = (0..cols).map(|i| ((i % 13) as f32 - 6.0) * 0.1).collect();
+        let w_nv = quantize_nvfp4(&w);
+        let scale = 1e-4f32;
+
+        let mut cpu_y = vec![0.0f32; rows];
+        matvec_quantized_cpu(DType::NVFP4, &w_nv, rows, cols, &x, &mut cpu_y).unwrap();
+
+        let d_w = rt.alloc_device(w_nv.len()).unwrap();
+        let d_x = rt.alloc_device(cols * 4).unwrap();
+        let d_y = rt.alloc_device(rows * 4).unwrap();
+        rt.upload(&d_w, &w_nv).unwrap();
+
+        let mut h_in = rt.alloc_pinned(cols * 4).unwrap();
+        let mut h_out = rt.alloc_pinned(rows * 4).unwrap();
+        h_in.as_mut_f32_slice()[..cols].copy_from_slice(&x);
+
+        // Fully async pipeline on compute_stream: H2D -> GEMV -> D2H -> 1 single sync!
+        rt.upload_f32_compute_async(&d_x, &h_in, cols).unwrap();
+        rt.launch_nvfp4_gemv_scaled(&d_w, &d_x, &d_y, rows as u32, cols as u32, scale)
+            .unwrap();
+        rt.download_f32_compute_async(&d_y, &mut h_out, rows)
+            .unwrap();
+        rt.sync_compute().unwrap();
+
+        let gpu_y = h_out.as_f32_slice();
+        for r in 0..rows {
+            let exp = cpu_y[r] * scale;
+            assert!(
+                (exp - gpu_y[r]).abs() < 1e-3,
+                "Async pinned staging mismatch at row {r}: cpu={exp} gpu={}",
+                gpu_y[r]
+            );
         }
     }
 
@@ -1076,12 +1940,126 @@ mod tests {
         // Simulate Tokio spawn_blocking running inference on a different OS thread than model load!
         std::thread::spawn(move || {
             let input: Vec<f32> = (0..64).map(|i| i as f32 * 0.5).collect();
-            rt_clone.upload_f32(&d_buf, &input).unwrap();
+            let mut h_in = rt_clone.alloc_pinned(256).unwrap();
+            let mut h_out = rt_clone.alloc_pinned(256).unwrap();
+            h_in.as_mut_f32_slice()[..64].copy_from_slice(&input);
+            rt_clone.upload_f32_compute_async(&d_buf, &h_in, 64).unwrap();
+            rt_clone
+                .download_f32_compute_async(&d_buf, &mut h_out, 64)
+                .unwrap();
+            rt_clone.sync_compute().unwrap();
+            assert_eq!(&h_out.as_f32_slice()[..64], &input[..]);
+
             let mut output = vec![0.0f32; 64];
+            rt_clone.upload_f32(&d_buf, &input).unwrap();
             rt_clone.download_f32(&d_buf, &mut output).unwrap();
             assert_eq!(input, output);
         })
         .join()
         .unwrap();
+    }
+
+    #[test]
+    fn test_benchmark_kernel_latencies() {
+        let Ok(rt) = BlackwellRuntime::new(0) else {
+            return;
+        };
+        let hw = rt.benchmark_hardware().unwrap();
+        eprintln!(
+            "HW: {} ({}) | GDDR7={:.1} GB/s | PCIe H2D={:.1} GB/s | NVFP4 2048x2048={:.1} us ({:.1} GB/s)",
+            hw.gpu_name,
+            hw.sm_arch,
+            hw.gddr_bandwidth_gbps,
+            hw.pcie_h2d_dma_gbps,
+            hw.nvfp4_gemv_2048_us,
+            hw.nvfp4_effective_gbps
+        );
+
+        fn time_op(rt: &BlackwellRuntime, iters: usize, mut f: impl FnMut() -> Result<()>) -> f64 {
+            f().unwrap();
+            rt.sync_compute().unwrap();
+            let mut s: CuEvent = ptr::null_mut();
+            let mut e: CuEvent = ptr::null_mut();
+            unsafe {
+                (rt.drv.cu_event_create)(&mut s, 0);
+                (rt.drv.cu_event_create)(&mut e, 0);
+                (rt.drv.cu_event_record)(s, rt.compute_stream);
+            }
+            for _ in 0..iters {
+                f().unwrap();
+            }
+            let mut ms = 0.0f32;
+            unsafe {
+                (rt.drv.cu_event_record)(e, rt.compute_stream);
+                (rt.drv.cu_event_synchronize)(e);
+                (rt.drv.cu_event_elapsed_time)(&mut ms, s, e);
+                (rt.drv.cu_event_destroy)(s);
+                (rt.drv.cu_event_destroy)(e);
+            }
+            (ms as f64 * 1000.0) / iters as f64
+        }
+
+        for &(rows, cols) in &[
+            (512u32, 2048u32),
+            (2048, 2048),
+            (6144, 2048),
+            (2048, 6144),
+            (150144, 2048),
+        ] {
+            let d_x = rt.alloc_device(cols as usize * 4).unwrap();
+            let d_y = rt.alloc_device(rows as usize * 4).unwrap();
+
+            let nv_bytes = (rows as usize) * ((cols as usize).div_ceil(16) * 9);
+            let d_nv = rt.alloc_device(nv_bytes).unwrap();
+            let iters = if rows > 50000 { 10 } else { 50 };
+            let us_nv = time_op(&rt, iters, || {
+                rt.launch_nvfp4_gemv(&d_nv, &d_x, &d_y, rows, cols)
+            });
+            let gb_nv = (nv_bytes as f64) / (us_nv * 1e3);
+
+            let q8_bytes = (rows as usize) * ((cols as usize).div_ceil(32) * 34);
+            let d_q8 = rt.alloc_device(q8_bytes).unwrap();
+            let us_q8 = time_op(&rt, iters, || {
+                rt.launch_q8_0_gemv(&d_q8, &d_x, &d_y, rows, cols)
+            });
+            let gb_q8 = (q8_bytes as f64) / (us_q8 * 1e3);
+
+            let q4_bytes = (rows as usize) * ((cols as usize).div_ceil(32) * 18);
+            let d_q4 = rt.alloc_device(q4_bytes).unwrap();
+            let us_q4 = time_op(&rt, iters, || {
+                rt.launch_q4_0_gemv(&d_q4, &d_x, &d_y, rows, cols)
+            });
+            let gb_q4 = (q4_bytes as f64) / (us_q4 * 1e3);
+
+            eprintln!(
+                "Shape {:6}x{:<4} | NVFP4: {:7.1} us ({:5.1} GB/s) | Q8_0: {:7.1} us ({:5.1} GB/s) | Q4_0: {:7.1} us ({:5.1} GB/s)",
+                rows, cols, us_nv, gb_nv, us_q8, gb_q8, us_q4, gb_q4
+            );
+        }
+
+        // Benchmark Fused NVFP4 Gate+Up+SwiGLU vs 3 separate launches
+        for &(rows, cols) in &[(512u32, 2048u32), (2048, 2048), (6144, 2048)] {
+            let nv_bytes = (rows as usize) * ((cols as usize).div_ceil(16) * 9);
+            let d_g = rt.alloc_device(nv_bytes).unwrap();
+            let d_u = rt.alloc_device(nv_bytes).unwrap();
+            let d_x = rt.alloc_device(cols as usize * 4).unwrap();
+            let d_tmp_g = rt.alloc_device(rows as usize * 4).unwrap();
+            let d_tmp_u = rt.alloc_device(rows as usize * 4).unwrap();
+            let d_out = rt.alloc_device(rows as usize * 4).unwrap();
+
+            let us_sep = time_op(&rt, 50, || {
+                rt.launch_nvfp4_gemv_scaled(&d_g, &d_x, &d_tmp_g, rows, cols, 1e-4)?;
+                rt.launch_nvfp4_gemv_scaled(&d_u, &d_x, &d_tmp_u, rows, cols, 1e-4)?;
+                rt.launch_swiglu(&d_tmp_g, &d_tmp_u, &d_out, rows)
+            });
+            let us_fused = time_op(&rt, 50, || {
+                rt.launch_nvfp4_gate_up_swiglu(&d_g, &d_u, &d_x, &d_out, rows, cols, 1e-4, 1e-4)
+            });
+            let gb_fused = (2.0 * nv_bytes as f64) / (us_fused * 1e3);
+            eprintln!(
+                "Gate+Up+SwiGLU {:4}x{:<4} | 3-kernel: {:5.1} us | Fused 1-kernel: {:5.1} us ({:5.1} GB/s, {:.2}x)",
+                rows, cols, us_sep, us_fused, gb_fused, us_sep / us_fused
+            );
+        }
     }
 }

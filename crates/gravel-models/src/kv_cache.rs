@@ -1,4 +1,5 @@
-use gravel_core::{f32_to_fp8_e4m3, fp8_e4m3_to_f32};
+use gravel_core::{f32_to_fp8_e4m3, FP8_E4M3_LUT};
+use rayon::prelude::*;
 
 use crate::catalog::{AttentionKind, ModelConfig};
 
@@ -86,6 +87,58 @@ impl ModelKvState {
         }
     }
 
+    /// Check whether this KV state can be losslessly truncated back to `new_pos`
+    /// (true when `new_pos <= self.pos`, no recurrent DeltaNet layers need rewinding,
+    /// and no sliding-window ring buffer has overwritten slots needed for `0..new_pos`).
+    pub fn can_truncate_to(&self, new_pos: usize) -> bool {
+        if new_pos == 0 {
+            return true;
+        }
+        if new_pos > self.pos {
+            return false;
+        }
+        for layer in &self.layers {
+            match layer {
+                LayerState::DeltaNet { .. } => {
+                    if new_pos != self.pos {
+                        return false;
+                    }
+                }
+                LayerState::KvCache {
+                    max_slots, seq_len, ..
+                } => {
+                    // Exact truncation requires either no ring wrap-around yet or no rewind.
+                    if *seq_len > *max_slots && new_pos < *seq_len {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    /// Truncate KV cache positions back to `new_pos` for O(1) multi-turn prefix reuse
+    /// or mid-forward cancellation rollback.
+    pub fn truncate(&mut self, new_pos: usize) {
+        if new_pos == 0 {
+            self.reset();
+            return;
+        }
+        self.pos = self.pos.min(new_pos);
+        for layer in &mut self.layers {
+            match layer {
+                LayerState::KvCache { seq_len, .. } => {
+                    *seq_len = (*seq_len).min(new_pos);
+                }
+                LayerState::DeltaNet { state, .. } => {
+                    if new_pos == 0 {
+                        state.fill(0.0);
+                    }
+                }
+            }
+        }
+    }
+
     pub fn total_bytes(&self) -> usize {
         self.layers
             .iter()
@@ -144,6 +197,7 @@ impl LayerState {
     }
 
     /// Compute online Flash-Decode GQA output across active KV slots (with optional Flint 1.1 learned attention sink).
+    /// Uses O(1) `FP8_E4M3_LUT`, factored head scales, and Rayon head-level parallelism for `active_len >= 64`.
     pub fn attend_gqa(&self, q: &[f32], n_heads: usize, sink_logits: Option<&[f32]>, out: &mut [f32]) {
         let LayerState::KvCache {
             max_slots,
@@ -160,43 +214,51 @@ impl LayerState {
             return;
         };
 
+        let max_slots = *max_slots;
+        let n_kv_heads = *n_kv_heads;
+        let head_dim = *head_dim;
+        let seq_len = *seq_len;
+
         let active_len = match sliding_window {
-            Some(w) => (*seq_len).min(*w).min(*max_slots),
-            None => (*seq_len).min(*max_slots),
+            Some(w) => seq_len.min(*w).min(max_slots),
+            None => seq_len.min(max_slots),
         };
         let start_logical = seq_len.saturating_sub(active_len);
-        let group = (n_heads / (*n_kv_heads).max(1)).max(1);
-        let inv_sqrt_d = 1.0 / (*head_dim as f32).sqrt();
+        let group = (n_heads / n_kv_heads.max(1)).max(1);
+        let inv_sqrt_d = 1.0 / (head_dim as f32).sqrt();
+        let lut = &FP8_E4M3_LUT;
 
-        for h in 0..n_heads {
+        let compute_head = |h: usize, out_h: &mut [f32]| {
             let kvh = h / group;
-            let q_h = &q[h * *head_dim..(h + 1) * *head_dim];
-            let out_h = &mut out[h * *head_dim..(h + 1) * *head_dim];
+            let q_h = &q[h * head_dim..(h + 1) * head_dim];
             out_h.fill(0.0);
 
             let mut m_i = sink_logits.map(|s| s[h]).unwrap_or(f32::NEG_INFINITY);
             let mut l_i = if sink_logits.is_some() { 1.0f32 } else { 0.0f32 };
 
-            for logical_pos in start_logical..*seq_len {
-                let slot = logical_pos % *max_slots;
-                let ks = k_scales[slot * *n_kv_heads + kvh];
-                let vs = v_scales[slot * *n_kv_heads + kvh];
-                let off = (slot * *n_kv_heads + kvh) * *head_dim;
+            for logical_pos in start_logical..seq_len {
+                let slot = logical_pos % max_slots;
+                let scale_idx = slot * n_kv_heads + kvh;
+                let ks = k_scales[scale_idx];
+                let vs = v_scales[scale_idx];
+                let off = scale_idx * head_dim;
+                let k_row = &k_fp8[off..off + head_dim];
+                let v_row = &v_fp8[off..off + head_dim];
 
                 let mut dot = 0.0f32;
-                for d in 0..*head_dim {
-                    dot += q_h[d] * fp8_e4m3_to_f32(k_fp8[off + d]) * ks;
+                for d in 0..head_dim {
+                    dot += q_h[d] * lut[k_row[d] as usize];
                 }
-                let score = dot * inv_sqrt_d;
+                let score = dot * ks * inv_sqrt_d;
                 let m_new = m_i.max(score);
                 let alpha = (m_i - m_new).exp();
                 let p = (score - m_new).exp();
                 l_i = l_i * alpha + p;
                 m_i = m_new;
 
-                for d in 0..*head_dim {
-                    let vv = fp8_e4m3_to_f32(v_fp8[off + d]) * vs;
-                    out_h[d] = out_h[d] * alpha + p * vv;
+                let pv = p * vs;
+                for d in 0..head_dim {
+                    out_h[d] = out_h[d] * alpha + pv * lut[v_row[d] as usize];
                 }
             }
 
@@ -206,6 +268,128 @@ impl LayerState {
                     *v *= inv_l;
                 }
             }
+        };
+
+        if active_len >= 64 && n_heads >= 4 {
+            out[..n_heads * head_dim]
+                .par_chunks_mut(head_dim)
+                .enumerate()
+                .for_each(|(h, out_h)| compute_head(h, out_h));
+        } else {
+            for (h, out_h) in out[..n_heads * head_dim].chunks_mut(head_dim).enumerate() {
+                compute_head(h, out_h);
+            }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::catalog::{FfnActivation, ModelFamily};
+    use gravel_core::RopeStyle;
+
+    fn test_config(window: Option<usize>) -> ModelConfig {
+        let attn = match window {
+            Some(w) => AttentionKind::SlidingWindow {
+                window: w,
+                has_sinks: false,
+            },
+            None => AttentionKind::FullGqa,
+        };
+        ModelConfig {
+            name: "test-kv".into(),
+            family: ModelFamily::GenericMoe,
+            vocab_size: 32,
+            hidden_size: 64,
+            num_physical_layers: 1,
+            looped_range: None,
+            dense_layers: vec![],
+            num_heads: 4,
+            num_kv_heads: 2,
+            head_dim: 16,
+            rotary_dim: 16,
+            rope_theta: 10000.0,
+            rope_style: RopeStyle::NeoX,
+            rms_norm_eps: 1e-6,
+            norm_weight_offset: 0.0,
+            num_experts: 4,
+            top_k: 2,
+            expert_intermediate_size: 32,
+            shared_expert_intermediate_size: 0,
+            dense_intermediate_size: 64,
+            activation: FfnActivation::SwiGlu,
+            max_context: 256,
+            has_engram_ple: false,
+            has_mtp_head: false,
+            is_uncensored_variant: false,
+            use_sigmoid_router: false,
+            add_bos_token: false,
+            layer_attention: vec![attn],
+            layer_use_rope: vec![true],
+        }
+    }
+
+    #[test]
+    fn test_kv_truncate_and_parallel_gqa_consistency() {
+        let cfg = test_config(None);
+        let mut kv = ModelKvState::new(&cfg, 256);
+        let kv_dim = cfg.num_kv_heads * cfg.head_dim;
+        let q_dim = cfg.num_heads * cfg.head_dim;
+
+        // Push 80 positions (exercises Rayon parallel path active_len >= 64)
+        for p in 0..80usize {
+            let k: Vec<f32> = (0..kv_dim).map(|i| (((p * 7 + i * 3) % 19) as f32 - 9.0) * 0.1).collect();
+            let v: Vec<f32> = (0..kv_dim).map(|i| (((p * 11 + i * 5) % 23) as f32 - 11.0) * 0.1).collect();
+            kv.layers[0].push_kv(&k, &v);
+            kv.pos += 1;
+        }
+        let q: Vec<f32> = (0..q_dim).map(|i| ((i % 13) as f32 - 6.0) * 0.15).collect();
+        let mut out_full = vec![0.0f32; q_dim];
+        kv.layers[0].attend_gqa(&q, cfg.num_heads, None, &mut out_full);
+        assert!(out_full.iter().all(|v| v.is_finite()));
+
+        // Truncate back to 20, re-push 20..80 identically, verify identical output!
+        assert!(kv.can_truncate_to(20));
+        kv.truncate(20);
+        assert_eq!(kv.pos, 20);
+        for p in 20..80usize {
+            let k: Vec<f32> = (0..kv_dim).map(|i| (((p * 7 + i * 3) % 19) as f32 - 9.0) * 0.1).collect();
+            let v: Vec<f32> = (0..kv_dim).map(|i| (((p * 11 + i * 5) % 23) as f32 - 11.0) * 0.1).collect();
+            kv.layers[0].push_kv(&k, &v);
+            kv.pos += 1;
+        }
+        let mut out_after = vec![0.0f32; q_dim];
+        kv.layers[0].attend_gqa(&q, cfg.num_heads, None, &mut out_after);
+        for i in 0..q_dim {
+            assert!(
+                (out_full[i] - out_after[i]).abs() < 1e-5,
+                "KV truncate replay mismatch at {i}: {} vs {}",
+                out_full[i],
+                out_after[i]
+            );
+        }
+    }
+
+    #[test]
+    fn test_sliding_window_truncate_safety() {
+        let cfg = test_config(Some(16));
+        let mut kv = ModelKvState::new(&cfg, 256);
+        let kv_dim = cfg.num_kv_heads * cfg.head_dim;
+        let z = vec![0.1f32; kv_dim];
+        for _ in 0..10 {
+            kv.layers[0].push_kv(&z, &z);
+            kv.pos += 1;
+        }
+        // No wrap-around yet (10 <= 16) -> safe to truncate anywhere in 0..=10
+        assert!(kv.can_truncate_to(5));
+        for _ in 10..20 {
+            kv.layers[0].push_kv(&z, &z);
+            kv.pos += 1;
+        }
+        // Wrapped around (20 > 16) -> cannot rewind to 10, only 0 or 20
+        assert!(!kv.can_truncate_to(10));
+        assert!(kv.can_truncate_to(0));
+        assert!(kv.can_truncate_to(20));
     }
 }

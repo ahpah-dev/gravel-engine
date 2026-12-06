@@ -189,24 +189,40 @@ pub const E2M1_LUT: [f32; 16] = [
     -0.0, -0.5, -1.0, -1.5, -2.0, -3.0, -4.0, -6.0,
 ];
 
-/// Decode an FP8 E4M3FN byte (1 sign, 4 exp bias=7, 3 mantissa, no Inf, 0x7F/0xFF = NaN) to f32.
-#[inline]
-pub fn fp8_e4m3_to_f32(bits: u8) -> f32 {
-    let sign = if (bits & 0x80) != 0 { -1.0f32 } else { 1.0f32 };
-    let exp = ((bits >> 3) & 0x0F) as i32;
-    let mant = (bits & 0x07) as u32;
-    if exp == 0 {
-        // Subnormal: 2^-6 * (mant / 8)
-        sign * (mant as f32) * (1.0 / 512.0)
-    } else if exp == 15 && mant == 7 {
-        f32::NAN
-    } else {
-        let val = (1.0 + (mant as f32) / 8.0) * 2.0f32.powi(exp - 7);
-        sign * val
+/// Precomputed 256-entry FP8 E4M3FN -> f32 lookup table (1 sign, 4 exp bias=7, 3 mantissa,
+/// no Inf, 0x7F/0xFF = NaN) for O(1) branch-free decoding inside attention and dequant loops.
+pub const FP8_E4M3_LUT: [f32; 256] = {
+    let mut lut = [0.0f32; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let bits = i as u8;
+        let sign_bit = ((bits & 0x80) as u32) << 24;
+        let exp = ((bits >> 3) & 0x0F) as u32;
+        let mant = (bits & 0x07) as u32;
+        lut[i] = if exp == 0 {
+            // Subnormal: ±(mant / 512.0), preserving signed zero for mant == 0
+            let mag = (mant as f32) * (1.0 / 512.0);
+            if sign_bit != 0 { -mag } else { mag }
+        } else if exp == 15 && mant == 7 {
+            f32::NAN
+        } else {
+            // Exact IEEE-754 f32 bit construction:
+            // exponent = (exp - 7) + 127 = exp + 120; 3-bit mantissa placed in bits [22..20]
+            f32::from_bits(sign_bit | ((exp + 120) << 23) | (mant << 20))
+        };
+        i += 1;
     }
+    lut
+};
+
+/// Decode an FP8 E4M3FN byte (1 sign, 4 exp bias=7, 3 mantissa, no Inf, 0x7F/0xFF = NaN) to f32
+/// via O(1) lookup in `FP8_E4M3_LUT`.
+#[inline(always)]
+pub fn fp8_e4m3_to_f32(bits: u8) -> f32 {
+    FP8_E4M3_LUT[bits as usize]
 }
 
-/// Encode an f32 value into FP8 E4M3FN (saturating to ±448.0).
+/// Encode an f32 value into FP8 E4M3FN (saturating to ±448.0) using fast IEEE-754 bit extraction.
 #[inline]
 pub fn f32_to_fp8_e4m3(v: f32) -> u8 {
     if v.is_nan() {
@@ -222,9 +238,11 @@ pub fn f32_to_fp8_e4m3(v: f32) -> u8 {
         let mant = (abs * 512.0).round().clamp(0.0, 7.0) as u8;
         return sign | mant;
     }
-    let exp_unbiased = abs.log2().floor() as i32;
+    let fbits = abs.to_bits();
+    let exp_unbiased = ((fbits >> 23) & 0xFF) as i32 - 127;
     let exp = (exp_unbiased + 7).clamp(1, 15);
-    let base = 2.0f32.powi(exp - 7);
+    // Exact 2^(exp - 7) via IEEE-754 exponent bits (no powi/log2 calls!)
+    let base = f32::from_bits(((exp + 120) as u32) << 23);
     let mut mant = ((abs / base - 1.0) * 8.0).round() as i32;
     let mut final_exp = exp;
     if mant >= 8 {
@@ -282,28 +300,57 @@ fn quantize_e2m1_scalar(v: f32) -> u8 {
     sign | mag
 }
 
-/// Quantize an f32 slice into Blackwell NVFP4 format (16-element blocks, 9 bytes/block:
-/// `[scale_e4m3: u8, packed_e2m1: [u8; 8]]`) with an explicit per-tensor FP32 global scale
-/// (NVIDIA Blackwell two-level NVFP4 micro-scaling, preventing FP8 E4M3 underflow on small weights).
-pub fn quantize_nvfp4_scaled(src: &[f32], tensor_scale: f32) -> Vec<u8> {
+/// Quantize an f32 slice into Blackwell NVFP4 format directly into `out` (zero allocation!).
+/// `out` must have length at least `src.len().div_ceil(16) * 9`.
+pub fn quantize_nvfp4_scaled_into(src: &[f32], tensor_scale: f32, out: &mut [u8]) {
     let inv_tensor = if tensor_scale > 0.0 && tensor_scale.is_finite() {
         1.0 / tensor_scale
     } else {
         1.0
     };
     let blocks = src.len().div_ceil(16);
-    let mut out = vec![0u8; blocks * 9];
-    for b in 0..blocks {
+    let full_blocks = src.len() / 16;
+
+    // Fast path for complete 16-element blocks (eliminates inner bounds checks)
+    for b in 0..full_blocks {
+        let blk_src = &src[b * 16..(b + 1) * 16];
+        let mut amax = 0.0f32;
+        for &v in blk_src {
+            amax = amax.max(v.abs());
+        }
+        let raw_scale = if amax > 0.0 {
+            (amax * inv_tensor) / 6.0
+        } else {
+            0.0
+        };
+        let scale_fp8 = f32_to_fp8_e4m3(raw_scale);
+        let scale = FP8_E4M3_LUT[scale_fp8 as usize];
+        let inv_scale = if scale > 0.0 { inv_tensor / scale } else { 0.0 };
+
+        let dst = &mut out[b * 9..(b + 1) * 9];
+        dst[0] = scale_fp8;
+        for i in 0..8 {
+            let q0 = quantize_e2m1_scalar(blk_src[2 * i] * inv_scale);
+            let q1 = quantize_e2m1_scalar(blk_src[2 * i + 1] * inv_scale);
+            dst[1 + i] = (q0 & 0x0F) | ((q1 & 0x0F) << 4);
+        }
+    }
+
+    // Remainder partial block (when src.len() is not a multiple of 16)
+    for b in full_blocks..blocks {
         let start = b * 16;
         let end = (start + 16).min(src.len());
         let mut amax = 0.0f32;
         for &v in &src[start..end] {
-            amax = amax.max((v * inv_tensor).abs());
+            amax = amax.max(v.abs());
         }
-        // Max representable E2M1 magnitude is 6.0
-        let raw_scale = if amax > 0.0 { amax / 6.0 } else { 0.0 };
+        let raw_scale = if amax > 0.0 {
+            (amax * inv_tensor) / 6.0
+        } else {
+            0.0
+        };
         let scale_fp8 = f32_to_fp8_e4m3(raw_scale);
-        let scale = fp8_e4m3_to_f32(scale_fp8);
+        let scale = FP8_E4M3_LUT[scale_fp8 as usize];
         let inv_scale = if scale > 0.0 { inv_tensor / scale } else { 0.0 };
 
         let dst = &mut out[b * 9..(b + 1) * 9];
@@ -316,6 +363,15 @@ pub fn quantize_nvfp4_scaled(src: &[f32], tensor_scale: f32) -> Vec<u8> {
             dst[1 + i] = (q0 & 0x0F) | ((q1 & 0x0F) << 4);
         }
     }
+}
+
+/// Quantize an f32 slice into Blackwell NVFP4 format (16-element blocks, 9 bytes/block:
+/// `[scale_e4m3: u8, packed_e2m1: [u8; 8]]`) with an explicit per-tensor FP32 global scale
+/// (NVIDIA Blackwell two-level NVFP4 micro-scaling, preventing FP8 E4M3 underflow on small weights).
+pub fn quantize_nvfp4_scaled(src: &[f32], tensor_scale: f32) -> Vec<u8> {
+    let blocks = src.len().div_ceil(16);
+    let mut out = vec![0u8; blocks * 9];
+    quantize_nvfp4_scaled_into(src, tensor_scale, &mut out);
     out
 }
 
@@ -437,24 +493,40 @@ pub fn dequantize_q4_0(src: &[u8], dst: &mut [f32]) {
     }
 }
 
-/// Quantize an f32 slice into GGUF Q8_0 format (32-element blocks, 34 bytes/block)
-/// with an optional global FP32 tensor scale so tiny weights stay in normal FP16 range.
-pub fn quantize_q8_0_scaled(src: &[f32], tensor_scale: f32) -> Vec<u8> {
+/// Quantize an f32 slice into GGUF Q8_0 format directly into `out` (zero allocation!).
+/// `out` must have length at least `src.len().div_ceil(32) * 34`.
+pub fn quantize_q8_0_scaled_into(src: &[f32], tensor_scale: f32, out: &mut [u8]) {
     let inv_tensor = if tensor_scale > 0.0 && tensor_scale.is_finite() {
         1.0 / tensor_scale
     } else {
         1.0
     };
     let blocks = src.len().div_ceil(32);
-    let mut out = vec![0u8; blocks * 34];
-    for b in 0..blocks {
+    let full_blocks = src.len() / 32;
+    for b in 0..full_blocks {
+        let blk_src = &src[b * 32..(b + 1) * 32];
+        let mut amax = 0.0f32;
+        for &v in blk_src {
+            amax = amax.max(v.abs());
+        }
+        let d = (amax * inv_tensor) / 127.0;
+        let id = if d != 0.0 { inv_tensor / d } else { 0.0 };
+        let dst = &mut out[b * 34..(b + 1) * 34];
+        let d_bits = f16::from_f32(d).to_le_bytes();
+        dst[0] = d_bits[0];
+        dst[1] = d_bits[1];
+        for j in 0..32 {
+            dst[2 + j] = (blk_src[j] * id).round().clamp(-127.0, 127.0) as i8 as u8;
+        }
+    }
+    for b in full_blocks..blocks {
         let start = b * 32;
         let end = (start + 32).min(src.len());
         let mut amax = 0.0f32;
         for &v in &src[start..end] {
-            amax = amax.max((v * inv_tensor).abs());
+            amax = amax.max(v.abs());
         }
-        let d = amax / 127.0;
+        let d = (amax * inv_tensor) / 127.0;
         let id = if d != 0.0 { inv_tensor / d } else { 0.0 };
         let dst = &mut out[b * 34..(b + 1) * 34];
         let d_bits = f16::from_f32(d).to_le_bytes();
@@ -465,6 +537,14 @@ pub fn quantize_q8_0_scaled(src: &[f32], tensor_scale: f32) -> Vec<u8> {
             dst[2 + j] = (v * id).round().clamp(-127.0, 127.0) as i8 as u8;
         }
     }
+}
+
+/// Quantize an f32 slice into GGUF Q8_0 format (32-element blocks, 34 bytes/block)
+/// with an optional global FP32 tensor scale so tiny weights stay in normal FP16 range.
+pub fn quantize_q8_0_scaled(src: &[f32], tensor_scale: f32) -> Vec<u8> {
+    let blocks = src.len().div_ceil(32);
+    let mut out = vec![0u8; blocks * 34];
+    quantize_q8_0_scaled_into(src, tensor_scale, &mut out);
     out
 }
 
@@ -644,7 +724,40 @@ pub fn dequantize_q5_1(src: &[u8], dst: &mut [f32]) {
 /// Dequantize GGUF Q2_K (256 elems / 84 bytes).
 pub fn dequantize_q2_k(src: &[u8], dst: &mut [f32]) {
     let blocks = dst.len().div_ceil(256);
-    for b in 0..blocks {
+    let full_blocks = dst.len() / 256;
+    for b in 0..full_blocks {
+        let blk = &src[b * 84..(b + 1) * 84];
+        let scales = &blk[0..16];
+        let qs = &blk[16..80];
+        let d = f16::from_le_bytes([blk[80], blk[81]]).to_f32();
+        let min = f16::from_le_bytes([blk[82], blk[83]]).to_f32();
+        let out_blk = &mut dst[b * 256..(b + 1) * 256];
+        let mut out_idx = 0usize;
+        let mut is = 0usize;
+        for chunk in 0..2 {
+            let q = &qs[chunk * 32..(chunk + 1) * 32];
+            for j in 0..4 {
+                let shift = j * 2;
+                let sc1 = scales[is];
+                is += 1;
+                let dl1 = d * (sc1 & 0x0F) as f32;
+                let ml1 = min * (sc1 >> 4) as f32;
+                for l in 0..16 {
+                    out_blk[out_idx + l] = dl1 * (((q[l] >> shift) & 3) as f32) - ml1;
+                }
+                out_idx += 16;
+                let sc2 = scales[is];
+                is += 1;
+                let dl2 = d * (sc2 & 0x0F) as f32;
+                let ml2 = min * (sc2 >> 4) as f32;
+                for l in 0..16 {
+                    out_blk[out_idx + l] = dl2 * (((q[l + 16] >> shift) & 3) as f32) - ml2;
+                }
+                out_idx += 16;
+            }
+        }
+    }
+    for b in full_blocks..blocks {
         let blk = &src[b * 84..(b + 1) * 84];
         let scales = &blk[0..16];
         let qs = &blk[16..80];
@@ -1185,19 +1298,23 @@ pub fn transcode_matrix_to_nvfp4(
     let mut out = vec![0u8; rows * out_stride];
     out.par_chunks_mut(out_stride)
         .enumerate()
-        .try_for_each(|(r, dst_row)| -> Result<()> {
-            let mut tmp = vec![0.0f32; cols];
-            let src_row = &src[r * in_stride..(r + 1) * in_stride];
-            dequantize_row(dtype, src_row, &mut tmp)?;
-            let packed = quantize_nvfp4_scaled(&tmp, tensor_scale);
-            dst_row.copy_from_slice(&packed[..out_stride]);
-            Ok(())
-        })?;
+        .try_for_each_init(
+            || vec![0.0f32; cols],
+            |tmp, (r, dst_row)| -> Result<()> {
+                let src_row = &src[r * in_stride..(r + 1) * in_stride];
+                dequantize_row(dtype, src_row, tmp)?;
+                quantize_nvfp4_scaled_into(tmp, tensor_scale, dst_row);
+                Ok(())
+            },
+        )?;
     Ok((out, tensor_scale))
 }
 
 /// Parallel row-wise transcode from any GGML quant matrix into native `Q8_0` for high-precision
 /// resident attention & LM-head projections on Blackwell PTX, returning `(bytes, tensor_scale_f32)`.
+///
+/// Uses L1-resident per-thread scratch buffers (zero multi-GB intermediate f32 allocations)
+/// so even 150K-vocab LM heads transcode within strict 2 GiB host RAM caps.
 pub fn transcode_matrix_to_q8_0(
     dtype: DType,
     src: &[u8],
@@ -1210,19 +1327,23 @@ pub fn transcode_matrix_to_q8_0(
     let in_stride = dtype.bytes_for_elements(cols);
     let out_stride = DType::Q8_0.bytes_for_elements(cols);
 
-    let mut f32_buf = vec![0.0f32; rows * cols];
-    f32_buf
-        .par_chunks_mut(cols)
-        .enumerate()
-        .try_for_each(|(r, dst_row)| -> Result<()> {
-            let src_row = &src[r * in_stride..(r + 1) * in_stride];
-            dequantize_row(dtype, src_row, dst_row)
-        })?;
+    // Parallel exact global amax scan using per-thread L1 buffers (zero giant f32 allocation!)
+    let global_amax = (0..rows)
+        .into_par_iter()
+        .map_init(
+            || vec![0.0f32; cols],
+            |tmp, r| -> Result<f32> {
+                let src_row = &src[r * in_stride..(r + 1) * in_stride];
+                dequantize_row(dtype, src_row, tmp)?;
+                let mut m = 0.0f32;
+                for &v in tmp.iter() {
+                    m = m.max(v.abs());
+                }
+                Ok(m)
+            },
+        )
+        .try_reduce(|| 0.0f32, |a, b| Ok(a.max(b)))?;
 
-    let global_amax = f32_buf
-        .par_iter()
-        .fold(|| 0.0f32, |m, &v| m.max(v.abs()))
-        .reduce(|| 0.0f32, f32::max);
     // Keep Q8_0 FP16 scales solidly in full normal range even for 1e-3 weights
     let tensor_scale = if global_amax > 0.0 && global_amax < 0.25 {
         global_amax / 4.0
@@ -1232,11 +1353,16 @@ pub fn transcode_matrix_to_q8_0(
 
     let mut out = vec![0u8; rows * out_stride];
     out.par_chunks_mut(out_stride)
-        .zip(f32_buf.par_chunks(cols))
-        .for_each(|(dst_row, src_row)| {
-            let packed = quantize_q8_0_scaled(src_row, tensor_scale);
-            dst_row.copy_from_slice(&packed[..out_stride]);
-        });
+        .enumerate()
+        .try_for_each_init(
+            || vec![0.0f32; cols],
+            |tmp, (r, dst_row)| -> Result<()> {
+                let src_row = &src[r * in_stride..(r + 1) * in_stride];
+                dequantize_row(dtype, src_row, tmp)?;
+                quantize_q8_0_scaled_into(tmp, tensor_scale, dst_row);
+                Ok(())
+            },
+        )?;
     Ok((out, tensor_scale))
 }
 
@@ -1486,6 +1612,41 @@ mod tests {
             let y_ref: f32 = (0..cols).map(|c| w[r * cols + c] * x[c]).sum();
             assert!((y_ref - y_q8[r]).abs() < 5e-4, "scaled Q8 mismatch at {r}: ref={y_ref} got={}", y_q8[r]);
             assert!((y_ref - y_nv[r]).abs() < 0.02, "scaled NVFP4 underflow/mismatch at {r}: ref={y_ref} got={}", y_nv[r]);
+        }
+    }
+
+    #[test]
+    fn test_fp8_e4m3_lut_exact_all_256_values() {
+        for bits in 0u16..=255 {
+            let b = bits as u8;
+            let sign = if (b & 0x80) != 0 { -1.0f32 } else { 1.0f32 };
+            let exp = ((b >> 3) & 0x0F) as i32;
+            let mant = (b & 0x07) as u32;
+            let expected = if exp == 0 {
+                sign * (mant as f32) * (1.0 / 512.0)
+            } else if exp == 15 && mant == 7 {
+                f32::NAN
+            } else {
+                sign * (1.0 + (mant as f32) / 8.0) * 2.0f32.powi(exp - 7)
+            };
+            let got = fp8_e4m3_to_f32(b);
+            if expected.is_nan() {
+                assert!(got.is_nan(), "expected NaN for 0x{b:02X}, got {got}");
+            } else {
+                assert_eq!(
+                    got.to_bits(),
+                    expected.to_bits(),
+                    "FP8_E4M3_LUT mismatch at 0x{b:02X}: got={got} expected={expected}"
+                );
+                // Round-trip finite non-zero values through f32_to_fp8_e4m3
+                if got != 0.0 {
+                    assert_eq!(
+                        f32_to_fp8_e4m3(got),
+                        b,
+                        "f32_to_fp8_e4m3 roundtrip failed at 0x{b:02X} (val={got})"
+                    );
+                }
+            }
         }
     }
 }

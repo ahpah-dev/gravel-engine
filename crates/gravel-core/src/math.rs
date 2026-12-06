@@ -50,6 +50,7 @@ pub enum RopeStyle {
 }
 
 /// Apply RoPE (including Gemma 4 Proportional RoPE when `rotary_dim < head_dim`).
+/// Precomputes `(sin, cos)` per frequency once and applies across all heads!
 pub fn apply_rope(
     vec: &mut [f32],
     n_heads: usize,
@@ -61,29 +62,34 @@ pub fn apply_rope(
 ) {
     let rdim = rotary_dim.min(head_dim);
     let half = rdim / 2;
-    for h in 0..n_heads {
-        let head = &mut vec[h * head_dim..(h + 1) * head_dim];
-        match style {
-            RopeStyle::Interleaved => {
-                for i in 0..half {
-                    let freq = 1.0 / theta.powf((2 * i) as f32 / rdim as f32);
-                    let angle = pos as f32 * freq;
-                    let (s, c) = angle.sin_cos();
-                    let x0 = head[2 * i];
-                    let x1 = head[2 * i + 1];
-                    head[2 * i] = x0 * c - x1 * s;
-                    head[2 * i + 1] = x0 * s + x1 * c;
+    let pos_f = pos as f32;
+    let inv_rdim = 2.0f32 / (rdim.max(1) as f32);
+    match style {
+        RopeStyle::Interleaved => {
+            for i in 0..half {
+                let angle = pos_f / theta.powf(i as f32 * inv_rdim);
+                let (s, c) = angle.sin_cos();
+                let idx0 = 2 * i;
+                let idx1 = idx0 + 1;
+                for h in 0..n_heads {
+                    let base = h * head_dim;
+                    let x0 = vec[base + idx0];
+                    let x1 = vec[base + idx1];
+                    vec[base + idx0] = x0 * c - x1 * s;
+                    vec[base + idx1] = x0 * s + x1 * c;
                 }
             }
-            RopeStyle::NeoX => {
-                for i in 0..half {
-                    let freq = 1.0 / theta.powf((2 * i) as f32 / rdim as f32);
-                    let angle = pos as f32 * freq;
-                    let (s, c) = angle.sin_cos();
-                    let x0 = head[i];
-                    let x1 = head[i + half];
-                    head[i] = x0 * c - x1 * s;
-                    head[i + half] = x0 * s + x1 * c;
+        }
+        RopeStyle::NeoX => {
+            for i in 0..half {
+                let angle = pos_f / theta.powf(i as f32 * inv_rdim);
+                let (s, c) = angle.sin_cos();
+                for h in 0..n_heads {
+                    let base = h * head_dim;
+                    let x0 = vec[base + i];
+                    let x1 = vec[base + i + half];
+                    vec[base + i] = x0 * c - x1 * s;
+                    vec[base + i + half] = x0 * s + x1 * c;
                 }
             }
         }

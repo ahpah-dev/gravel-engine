@@ -10,5 +10,6 @@ pub use catalog::{
 pub use kv_cache::{LayerState, ModelKvState};
 pub use runtime::{EngineConfig, GenerationMetrics, GravelEngine};
 pub use sampler::{
-    parse_assistant_output, ParsedAssistantOutput, ParsedToolCall, Sampler, SamplingParams,
+    has_repetition_loop, parse_assistant_output, ParsedAssistantOutput, ParsedToolCall, Sampler,
+    SamplingParams, ThinkingMode,
 };
