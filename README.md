@@ -40,7 +40,29 @@ Gravel ships with a **native `6.1 MB` WebView2 / WKWebView desktop app (`gravel-
 - **Live Hugging Face Model Library:** Search any repo on Hugging Face, filter by **Featured Blackwell MoEs**, **Uncensored / Abliterated**, **Unsloth Dynamic GGUFs**, or **NVFP4 / MXFP8**, inspect every quantization file with automatic **Blackwell Fit badges** (`VRAM Native`, `S3-FIFO Fast ≤2 GiB RAM`, `Direct-NVMe Stream`), and pull directly with live progress & cancel controls.
 - **Auto-Discovered Local Library (`My Models`):** Automatically scans Gravel Library (`~/.gravel/models`), **Hugging Face Hub Cache** (`~/.cache/huggingface/hub`), **LM Studio**, **Strata**, and custom folders—so models you already downloaded are 1-click loadable without duplicating gigabytes.
 - **Chat Studio:** Persistent multi-thread chat history, live SSE token streaming, collapsible `<think>` / `<|thought|>` reasoning drawers, syntax-formatted code blocks with 1-click copy, and a collapsible right-hand Inference Controls panel (System Prompt, Temperature, Top-P, Min-P, Top-K, Repeat Penalty).
+- **1-Click Plug & Play Agent Connectors:** Auto-detects and configures **Claude Code**, **Cline**, **Pi**, **OpenCode**, and **Qwen Code** in one click with automatic `.gravel-backup.json` snapshots and 1-click Restore.
 - **Blackwell Lab:** Visual 3-tier VRAM / Hard-Capped RAM / Direct-NVMe placement bar plus a 1-click live RTX 50-series hardware benchmark.
+
+<p align="center">
+  <img src="assets/gravel-desktop-agents.png" alt="Gravel Desktop — 1-Click Plug & Play Agent Connectors" width="100%">
+</p>
+
+Connect any coding agent from Gravel Desktop (**Agent Connectors** tab) or via CLI:
+```bash
+# Inspect all 5 coding agents (auto-detects installed binaries & config paths)
+./target/release/gravel agents
+
+# 1-click connect a single agent or all installed agents
+./target/release/gravel connect claude-code --model inkling-2-mini
+./target/release/gravel connect cline --model flint-1.1
+./target/release/gravel connect pi --model qwen4-35b-a3b
+./target/release/gravel connect opencode --model qwen4-35b-a3b
+./target/release/gravel connect qwen-code --model qwen4-35b-a3b
+./target/release/gravel connect all --model inkling-2-mini
+
+# 1-click disconnect & restore your exact pre-Gravel config backup
+./target/release/gravel disconnect all
+```
 
 Launch Gravel Desktop:
 ```bash
@@ -166,7 +188,7 @@ cmake --build kernels/build --config Release
 - `crates/gravel-models` — Inkling 2 Mini, Flint 1.1, Qwen4-35B-A3B, and Gemma 4 26B A4B (official & uncensored) configs, FP8 E4M3 KV-cache + DeltaNet state, sampler, reasoning/tool-call parsers, and `GravelEngine` runtime.
 - `crates/gravel-server` — Axum HTTP/SSE server exposing OpenAI (`/v1/chat/completions`, `/v1/models`), Anthropic (`/v1/messages`), live Hugging Face Hub search/quant-inspection/downloads (`/api/hf/*`, `/api/downloads`), multi-cache local model auto-scanner (`/api/local-models`), and the embedded Gravel Desktop Studio UI.
 - `crates/gravel-desktop` — Native `tao` + `wry` (WebView2 / WKWebView / WebKitGTK) desktop application wrapping `gravel-server` in a single `6.1 MB` binary.
-- `crates/gravel-cli` — Single `gravel` binary (`desktop`, `doctor`, `bench`, `plan`, `models`, `inspect`, `run`, `serve`, `pull`).
+- `crates/gravel-cli` — Single `gravel` binary (`desktop`, `agents`, `connect`, `disconnect`, `doctor`, `bench`, `plan`, `models`, `inspect`, `run`, `serve`, `pull`).
 
 ---
 

@@ -112,6 +112,30 @@ enum Commands {
         #[arg(short, long, default_value = "models")]
         out: PathBuf,
     },
+
+    /// List status of coding agent connectors (Claude Code, Cline, Pi, OpenCode, Qwen Code)
+    Agents,
+
+    /// One-click plug-and-play connect a coding agent (or 'all') to Gravel Engine
+    Connect {
+        /// Agent ID: claude-code, cline, pi, opencode, qwen-code, or 'all'
+        agent: String,
+        /// Model ID to configure (e.g. inkling-2-mini, flint-1.1, qwen4-35b-a3b, gemma4-26b-a4b)
+        #[arg(short, long, default_value = "inkling-2-mini")]
+        model: String,
+        /// Gravel server port
+        #[arg(long, default_value_t = 11435)]
+        port: u16,
+        /// Context window size
+        #[arg(long, default_value_t = 32768)]
+        ctx: usize,
+    },
+
+    /// Disconnect a coding agent (or 'all') and restore its pre-Gravel config backup
+    Disconnect {
+        /// Agent ID: claude-code, cline, pi, opencode, qwen-code, or 'all'
+        agent: String,
+    },
 }
 
 #[tokio::main]
@@ -165,6 +189,14 @@ async fn run_cli(cli: Cli) -> Result<()> {
             ctx,
         } => cmd_desktop(model, port, ram_cap_gb, ctx).await,
         Commands::Pull { repo, file, out } => cmd_pull(&repo, &file, &out),
+        Commands::Agents => cmd_agents(),
+        Commands::Connect {
+            agent,
+            model,
+            port,
+            ctx,
+        } => cmd_connect(&agent, &model, port, ctx),
+        Commands::Disconnect { agent } => cmd_disconnect(&agent),
     }
 }
 
@@ -502,5 +534,72 @@ fn cmd_pull(repo: &str, file: &str, out_dir: &PathBuf) -> Result<()> {
     let mut out = std::fs::File::create(&dest)?;
     let copied = std::io::copy(&mut reader, &mut out)?;
     println!("Downloaded {:.2} MiB -> {}", copied as f64 / (1024.0 * 1024.0), dest.display());
+    Ok(())
+}
+
+fn cmd_agents() -> Result<()> {
+    println!("=== Gravel Plug-and-Play Coding Agent Connectors ===");
+    for st in gravel_server::connectors::list_connectors() {
+        let state = if st.connected {
+            format!(
+                "CONNECTED ({} | {})",
+                st.connected_model.as_deref().unwrap_or("?"),
+                st.connected_url.as_deref().unwrap_or("?")
+            )
+        } else if st.cli_installed || st.config_exists {
+            "READY (installed)".into()
+        } else {
+            "NOT INSTALLED".into()
+        };
+        println!("• {:<16} [{}] -> {}", st.name, st.id, state);
+        println!("  Protocol : {} | Config: {}", st.protocol, st.config_path);
+        if let Some(cli) = &st.cli_path {
+            println!("  Binary   : {cli}");
+        }
+    }
+    println!("\nConnect any agent in one command: gravel connect <claude-code|cline|pi|opencode|qwen-code|all>");
+    Ok(())
+}
+
+fn cmd_connect(agent: &str, model: &str, port: u16, ctx: usize) -> Result<()> {
+    let opts = gravel_server::connectors::ConnectOptions {
+        base_url: format!("http://127.0.0.1:{port}"),
+        model_id: model.to_string(),
+        context_window: ctx,
+        max_tokens: 8192,
+    };
+    if agent.eq_ignore_ascii_case("all") {
+        let results = gravel_server::connectors::connect_all_installed(&opts);
+        if results.is_empty() {
+            println!("No installed coding agents detected. Pass an explicit ID (e.g. `gravel connect claude-code`) to pre-configure.");
+            return Ok(());
+        }
+        for r in results {
+            match r {
+                Ok(a) => println!("✓ {}", a.message),
+                Err(e) => eprintln!("✗ {e}"),
+            }
+        }
+    } else {
+        let res = gravel_server::connectors::connect_agent(agent, &opts)?;
+        println!("✓ {}", res.message);
+        if let Some(bak) = res.backup_path {
+            println!("  Backup saved -> {bak} (run `gravel disconnect {}` to restore)", res.agent_id);
+        }
+    }
+    Ok(())
+}
+
+fn cmd_disconnect(agent: &str) -> Result<()> {
+    if agent.eq_ignore_ascii_case("all") {
+        for id in gravel_server::connectors::ALL_AGENTS {
+            if let Ok(a) = gravel_server::connectors::disconnect_agent(id) {
+                println!("↺ {}", a.message);
+            }
+        }
+    } else {
+        let res = gravel_server::connectors::disconnect_agent(agent)?;
+        println!("↺ {}", res.message);
+    }
     Ok(())
 }

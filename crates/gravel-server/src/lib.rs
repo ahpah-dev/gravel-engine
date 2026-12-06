@@ -1,3 +1,4 @@
+pub mod connectors;
 pub mod hf;
 pub mod scanner;
 pub mod settings;
@@ -26,6 +27,10 @@ use tokio::sync::Mutex;
 use tokio_stream::wrappers::UnboundedReceiverStream;
 use tower_http::cors::CorsLayer;
 
+use crate::connectors::{
+    connect_agent, connect_all_installed, disconnect_agent, list_connectors, ConnectOptions,
+    ALL_AGENTS,
+};
 use crate::hf::{featured_blackwell_models, list_hf_repo_files, search_hf_models, DownloadManager};
 use crate::scanner::scan_local_models;
 use crate::settings::DesktopSettings;
@@ -115,6 +120,14 @@ struct HfDownloadReq {
 }
 
 #[derive(Debug, Deserialize)]
+struct ConnectorReq {
+    base_url: Option<String>,
+    model_id: Option<String>,
+    context_window: Option<usize>,
+    max_tokens: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
 struct LoadModelReq {
     path: String,
     context_length: Option<usize>,
@@ -197,6 +210,12 @@ pub fn build_router(
         .route("/api/local-models", get(local_models_handler))
         .route("/api/models/load", post(load_model_handler))
         .route("/api/models/unload", post(unload_model_handler))
+        // 1-Click Plug & Play Agent Connectors (Claude Code, Cline, Pi, OpenCode, Qwen Code)
+        .route("/api/connectors", get(connectors_list_handler))
+        .route("/api/connectors/connect-all", post(connectors_connect_all_handler))
+        .route("/api/connectors/disconnect-all", post(connectors_disconnect_all_handler))
+        .route("/api/connectors/:id/connect", post(connector_connect_handler))
+        .route("/api/connectors/:id/disconnect", post(connector_disconnect_handler))
         // Desktop Settings
         .route("/api/settings", get(get_settings_handler).post(save_settings_handler))
         // OpenAI-compatible API
@@ -543,6 +562,126 @@ async fn unload_model_handler(State(state): State<AppState>) -> Json<serde_json:
     *state.engine.lock().await = None;
     *state.loaded_path.lock().await = None;
     Json(serde_json::json!({ "status": "unloaded" }))
+}
+
+async fn connectors_list_handler() -> Json<serde_json::Value> {
+    let list = tokio::task::spawn_blocking(list_connectors)
+        .await
+        .unwrap_or_default();
+    Json(serde_json::json!({ "connectors": list }))
+}
+
+async fn resolve_connect_options(state: &AppState, req: Option<ConnectorReq>) -> ConnectOptions {
+    let loaded_model = state
+        .engine
+        .lock()
+        .await
+        .as_ref()
+        .map(|e| e.config.name.clone());
+    let settings = state.settings.lock().await.clone();
+
+    let req = req.unwrap_or(ConnectorReq {
+        base_url: None,
+        model_id: None,
+        context_window: None,
+        max_tokens: None,
+    });
+
+    ConnectOptions {
+        base_url: req
+            .base_url
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "http://127.0.0.1:11435".into()),
+        model_id: req
+            .model_id
+            .filter(|s| !s.trim().is_empty())
+            .or(loaded_model)
+            .unwrap_or_else(|| "inkling-2-mini".into()),
+        context_window: req.context_window.unwrap_or(settings.default_context_length),
+        max_tokens: req.max_tokens.unwrap_or(8_192),
+    }
+}
+
+async fn connector_connect_handler(
+    State(state): State<AppState>,
+    AxumPath(id): AxumPath<String>,
+    body: Option<Json<ConnectorReq>>,
+) -> Response {
+    let opts = resolve_connect_options(&state, body.map(|j| j.0)).await;
+    let res = tokio::task::spawn_blocking(move || connect_agent(&id, &opts)).await;
+    match res {
+        Ok(Ok(action)) => Json(action).into_response(),
+        Ok(Err(e)) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn connector_disconnect_handler(AxumPath(id): AxumPath<String>) -> Response {
+    let res = tokio::task::spawn_blocking(move || disconnect_agent(&id)).await;
+    match res {
+        Ok(Ok(action)) => Json(action).into_response(),
+        Ok(Err(e)) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response(),
+    }
+}
+
+async fn connectors_connect_all_handler(
+    State(state): State<AppState>,
+    body: Option<Json<ConnectorReq>>,
+) -> Response {
+    let opts = resolve_connect_options(&state, body.map(|j| j.0)).await;
+    let results = tokio::task::spawn_blocking(move || connect_all_installed(&opts))
+        .await
+        .unwrap_or_default();
+    let mut connected = Vec::new();
+    let mut errors = Vec::new();
+    for r in results {
+        match r {
+            Ok(a) => connected.push(a),
+            Err(e) => errors.push(e.to_string()),
+        }
+    }
+    Json(serde_json::json!({
+        "connected": connected,
+        "errors": errors,
+        "connectors": list_connectors()
+    }))
+    .into_response()
+}
+
+async fn connectors_disconnect_all_handler() -> Response {
+    let res = tokio::task::spawn_blocking(|| {
+        let mut restored = Vec::new();
+        for id in ALL_AGENTS {
+            if let Ok(a) = disconnect_agent(id) {
+                restored.push(a);
+            }
+        }
+        restored
+    })
+    .await
+    .unwrap_or_default();
+    Json(serde_json::json!({
+        "restored": res,
+        "connectors": list_connectors()
+    }))
+    .into_response()
 }
 
 async fn get_settings_handler(State(state): State<AppState>) -> Json<DesktopSettings> {

@@ -369,6 +369,10 @@
         <span>💾</span><span>My Models</span>
         <span id="nav-local-count" class="count">0</span>
       </div>
+      <div class="nav-item" data-view="agents" onclick="switchView('agents')">
+        <span>🔌</span><span>Agent Connectors</span>
+        <span id="nav-agents-count" class="count">0/5</span>
+      </div>
       <div class="nav-item" data-view="lab" onclick="switchView('lab')">
         <span>⚡</span><span>Blackwell Lab</span>
       </div>
@@ -541,6 +545,52 @@
       </div>
     </section>
 
+    <!-- VIEW 3.5: 1-CLICK AGENT CONNECTORS -->
+    <section id="view-agents" class="view">
+      <div class="page-scroll">
+        <div class="page-max">
+          <div class="page-header">
+            <div>
+              <h2>🔌 1-Click Plug &amp; Play Agent Connectors</h2>
+              <p>Auto-configure <strong>Claude Code</strong>, <strong>Cline</strong>, <strong>Pi</strong>, <strong>OpenCode</strong>, and <strong>Qwen Code</strong> to run locally on your Blackwell GPU. Gravel backs up your existing config before writing so you can restore anytime in 1 click.</p>
+            </div>
+            <div style="display:flex;gap:8px;flex-wrap:wrap">
+              <button class="btn-primary" style="width:auto" onclick="connectAllAgents()">⚡ Connect All Installed</button>
+              <button class="btn-secondary" onclick="disconnectAllAgents()">↺ Restore All Backups</button>
+            </div>
+          </div>
+
+          <div class="card" style="display:grid;grid-template-columns:1.4fr 1.2fr 0.8fr;gap:12px;align-items:end">
+            <div class="field">
+              <label>Target Model ID (auto-uses loaded model or pick any flagship)</label>
+              <input id="conn-model" class="text-input" list="conn-model-presets" value="inkling-2-mini" placeholder="e.g. inkling-2-mini, flint-1.1, qwen4-35b-a3b..." />
+              <datalist id="conn-model-presets">
+                <option value="inkling-2-mini"></option>
+                <option value="flint-1.1"></option>
+                <option value="qwen4-35b-a3b"></option>
+                <option value="gemma4-26b-a4b"></option>
+              </datalist>
+            </div>
+            <div class="field">
+              <label>Gravel Local Server URL</label>
+              <input id="conn-url" class="text-input" value="http://127.0.0.1:11435" />
+            </div>
+            <div class="field">
+              <label>Context Window</label>
+              <select id="conn-ctx" class="select-input">
+                <option value="32768" selected>32,768</option>
+                <option value="65536">65,536</option>
+                <option value="131072">131,072</option>
+                <option value="262144">262,144</option>
+              </select>
+            </div>
+          </div>
+
+          <div id="agents-grid" class="cards-grid"></div>
+        </div>
+      </div>
+    </section>
+
     <!-- VIEW 4: BLACKWELL LAB -->
     <section id="view-lab" class="view">
       <div class="page-scroll">
@@ -694,6 +744,7 @@ function switchView(v) {
   document.querySelectorAll('.nav-item').forEach(el => el.classList.toggle('active', el.dataset.view === v));
   if (v === 'hf' && !document.getElementById('hf-grid').children.length) runHfSearch();
   if (v === 'local') refreshLocalModels();
+  if (v === 'agents') refreshConnectors();
   if (v === 'lab') refreshLabPlan();
   if (v === 'settings') loadSettings();
 }
@@ -1140,6 +1191,115 @@ async function unloadModel() {
   refreshStatus();
 }
 
+/* ===== 1-CLICK AGENT CONNECTORS ===== */
+const AGENT_ICONS = {
+  'claude-code': '🟠',
+  'cline': '🤖',
+  'pi': '🥧',
+  'opencode': '🟢',
+  'qwen-code': '🟣'
+};
+
+function getConnectorPayload() {
+  return {
+    base_url: document.getElementById('conn-url').value.trim() || window.location.origin,
+    model_id: document.getElementById('conn-model').value.trim() || loadedModelName || 'inkling-2-mini',
+    context_window: +document.getElementById('conn-ctx').value || 32768,
+    max_tokens: 8192
+  };
+}
+
+async function refreshConnectors() {
+  try {
+    const res = await fetch('/api/connectors');
+    const data = await res.json();
+    const list = data.connectors || [];
+    const connectedCount = list.filter(c => c.connected).length;
+    document.getElementById('nav-agents-count').textContent = `${connectedCount}/${list.length}`;
+
+    if (loadedModelName && document.getElementById('conn-model').value === 'inkling-2-mini') {
+      document.getElementById('conn-model').value = loadedModelName;
+    }
+
+    const grid = document.getElementById('agents-grid');
+    if (!grid) return;
+    grid.innerHTML = list.map(c => `
+      <div class="model-card" style="${c.connected ? 'border-color: rgba(118,185,0,0.55);' : ''}">
+        <div class="model-card-top">
+          <div>
+            <div class="model-author">${esc(c.protocol)}</div>
+            <div class="model-title">${AGENT_ICONS[c.id] || '🔌'} ${esc(c.name)}</div>
+          </div>
+          ${c.connected
+            ? '<span class="tag green">● CONNECTED</span>'
+            : (c.cli_installed || c.config_exists
+                ? '<span class="tag cyan">● INSTALLED</span>'
+                : '<span class="tag">NOT FOUND</span>')}
+        </div>
+        <div style="font-size:12.5px;color:var(--text-2);line-height:1.45">${esc(c.description)}</div>
+        <div class="tag-wrap">
+          ${c.connected_model ? `<span class="tag green">Model: ${esc(c.connected_model)}</span>` : ''}
+          ${c.has_backup ? '<span class="tag amber">Backup Safe</span>' : ''}
+          <span class="tag">CLI: ${esc(c.cli_command)}</span>
+        </div>
+        <div style="font-size:11px;font-family:var(--mono);color:var(--muted);word-break:break-all">
+          Config: ${esc(c.config_path)}
+          ${c.cli_path ? `<br/>Binary: ${esc(c.cli_path)}` : ''}
+        </div>
+        <div class="model-card-actions" style="flex-wrap:wrap">
+          <button class="btn-primary" style="flex:1;padding:7px 10px;font-size:12.5px" onclick="connectOneAgent('${esc(c.id)}')">
+            ${c.connected ? '↻ Update Config' : '⚡ 1-Click Connect'}
+          </button>
+          ${c.connected || c.has_backup
+            ? `<button class="btn-danger" onclick="disconnectOneAgent('${esc(c.id)}')">↺ Restore</button>`
+            : ''}
+          <button class="btn-secondary" title="Copy launch command" onclick="navigator.clipboard.writeText('${esc(c.launch_hint)}');toast('Copied: ${esc(c.launch_hint)}')">📋 ${esc(c.launch_hint)}</button>
+        </div>
+      </div>
+    `).join('');
+  } catch (e) {
+    console.error(e);
+  }
+}
+
+async function connectOneAgent(id) {
+  const res = await fetch(`/api/connectors/${encodeURIComponent(id)}/connect`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(getConnectorPayload())
+  });
+  const data = await res.json();
+  if (!res.ok) { toast('Connect failed: ' + (data.error || res.status)); return; }
+  toast(data.message || `Connected ${id}!`);
+  refreshConnectors();
+}
+
+async function disconnectOneAgent(id) {
+  const res = await fetch(`/api/connectors/${encodeURIComponent(id)}/disconnect`, { method: 'POST' });
+  const data = await res.json();
+  if (!res.ok) { toast('Restore failed: ' + (data.error || res.status)); return; }
+  toast(data.message || `Restored ${id}`);
+  refreshConnectors();
+}
+
+async function connectAllAgents() {
+  const res = await fetch('/api/connectors/connect-all', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(getConnectorPayload())
+  });
+  const data = await res.json();
+  const n = (data.connected || []).length;
+  toast(`Connected ${n} installed coding agent(s) to Gravel Engine!`);
+  refreshConnectors();
+}
+
+async function disconnectAllAgents() {
+  await fetch('/api/connectors/disconnect-all', { method: 'POST' });
+  toast('Restored all backed-up coding agent configs.');
+  refreshConnectors();
+}
+
 /* ===== BLACKWELL LAB ===== */
 async function refreshLabPlan() {
   const m = document.getElementById('lab-model').value;
@@ -1268,10 +1428,15 @@ async function refreshStatus() {
 }
 
 /* INIT */
+if (window.location.origin && window.location.origin.startsWith('http')) {
+  const u = document.getElementById('conn-url');
+  if (u) u.value = window.location.origin;
+}
 renderSessions();
 renderChat();
 refreshStatus();
 refreshLocalModels();
+refreshConnectors();
 refreshDownloads();
 loadSettings();
 setInterval(refreshStatus, 3500);
