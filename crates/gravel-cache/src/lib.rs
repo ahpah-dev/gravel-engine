@@ -138,6 +138,19 @@ impl S3FifoExpertCache {
         self.entries.get(&key).map(|e| e.slot_id)
     }
 
+    /// Returns true once all VRAM slots in this cache have been filled at least once.
+    #[inline]
+    pub fn is_full(&self) -> bool {
+        self.free_slots.is_empty()
+    }
+
+    /// Returns true if `key` was recently evicted from VRAM (S3-FIFO ghost hit = proven
+    /// thrashing working-set expert that should be admitted to Tier-1 Host RAM with ZERO D2H!).
+    #[inline]
+    pub fn is_ghost(&self, key: ExpertKey) -> bool {
+        self.ghost_set.contains(&key)
+    }
+
     /// Look up or allocate a VRAM slot for `key`.
     pub fn access(&mut self, key: ExpertKey) -> SlotDecision {
         if let Some(entry) = self.entries.get_mut(&key) {
@@ -283,6 +296,9 @@ pub struct BoundedRamPool {
     used_bytes: usize,
     slabs: HashMap<ExpertKey, Vec<u8>>,
     fifo: VecDeque<ExpertKey>,
+    /// Reusable pre-faulted buffers (eliminates Windows VirtualAlloc/VirtualFree + 24-core TLB
+    /// shootdowns on 1 MiB expert allocations!). Counted strictly inside `used_bytes <= cap_bytes`.
+    recycle: Vec<Vec<u8>>,
 }
 
 impl BoundedRamPool {
@@ -292,6 +308,7 @@ impl BoundedRamPool {
             used_bytes: 0,
             slabs: HashMap::new(),
             fifo: VecDeque::new(),
+            recycle: Vec::new(),
         }
     }
 
@@ -307,9 +324,49 @@ impl BoundedRamPool {
         self.slabs.get(&key).map(|v| v.as_slice())
     }
 
+    /// Remove and return an expert slab (for exclusive Tier-1 victim caching:
+    /// promoting an expert back into VRAM frees its RAM slot for another victim!).
+    pub fn take(&mut self, key: ExpertKey) -> Option<Vec<u8>> {
+        let data = self.slabs.remove(&key)?;
+        self.used_bytes = self.used_bytes.saturating_sub(data.len());
+        Some(data)
+    }
+
+    /// Obtain a pre-faulted buffer of exact length `len` from the internal recycler (avoiding
+    /// Windows `NtAllocateVirtualMemory` + page-fault overhead on ~1 MiB expert buffers!).
+    pub fn alloc_slab(&mut self, len: usize) -> Vec<u8> {
+        if let Some(pos) = self.recycle.iter().position(|v| v.capacity() >= len) {
+            let mut buf = self.recycle.swap_remove(pos);
+            self.used_bytes = self.used_bytes.saturating_sub(buf.len());
+            buf.resize(len, 0);
+            return buf;
+        }
+        vec![0u8; len]
+    }
+
+    /// Return an unused slab buffer to the recycler so future misses avoid OS page faults.
+    /// Evicts oldest RAM entry if needed so the recycler ALWAYS stays warm (up to 12 slabs)
+    /// while strictly keeping `used_bytes <= cap_bytes`!
+    pub fn recycle_slab(&mut self, buf: Vec<u8>) {
+        let sz = buf.len();
+        if sz == 0 || sz > self.cap_bytes || self.recycle.len() >= 12 {
+            return;
+        }
+        while self.used_bytes + sz > self.cap_bytes {
+            let Some(victim) = self.fifo.pop_front() else {
+                return;
+            };
+            if let Some(old) = self.slabs.remove(&victim) {
+                self.used_bytes = self.used_bytes.saturating_sub(old.len());
+            }
+        }
+        self.used_bytes += sz;
+        self.recycle.push(buf);
+    }
+
     /// Insert an expert slab while strictly honoring `cap_bytes`.
-    /// Returns `false` if a single slab is larger than the entire RAM cap (in which case
-    /// Gravel streams it directly from NVMe through the pinned DMA bounce ring).
+    /// Evicted slabs are ALWAYS moved to the recycler (up to 12 slabs) instead of being
+    /// `drop()`ed, eliminating Windows `VirtualFree` + 24-core TLB shootdowns at steady state!
     pub fn insert(&mut self, key: ExpertKey, data: Vec<u8>) -> bool {
         let sz = data.len();
         if sz > self.cap_bytes {
@@ -317,14 +374,29 @@ impl BoundedRamPool {
         }
         if let Some(old) = self.slabs.remove(&key) {
             self.used_bytes = self.used_bytes.saturating_sub(old.len());
+            if self.recycle.len() < 12 && self.used_bytes + old.len() + sz <= self.cap_bytes {
+                self.used_bytes += old.len();
+                self.recycle.push(old);
+            }
         }
         while self.used_bytes + sz > self.cap_bytes {
-            let Some(victim) = self.fifo.pop_front() else {
-                break;
-            };
-            if let Some(buf) = self.slabs.remove(&victim) {
-                self.used_bytes = self.used_bytes.saturating_sub(buf.len());
+            // Evict oldest FIFO entry first (and recycle its pre-faulted Vec when recycle < 8!)
+            if let Some(victim) = self.fifo.pop_front() {
+                if let Some(buf) = self.slabs.remove(&victim) {
+                    self.used_bytes = self.used_bytes.saturating_sub(buf.len());
+                    if self.recycle.len() < 8 && self.used_bytes + buf.len() + sz <= self.cap_bytes
+                    {
+                        self.used_bytes += buf.len();
+                        self.recycle.push(buf);
+                    }
+                    continue;
+                }
             }
+            if let Some(rec) = self.recycle.pop() {
+                self.used_bytes = self.used_bytes.saturating_sub(rec.len());
+                continue;
+            }
+            break;
         }
         self.used_bytes += sz;
         self.slabs.insert(key, data);

@@ -157,6 +157,15 @@ impl ModelKvState {
 }
 
 impl LayerState {
+    /// Increment logical sequence length when KV storage is managed in GPU FP16 VRAM
+    /// (keeps `ModelKvState::can_truncate_to` and `truncate` 100% consistent).
+    #[inline]
+    pub fn bump_seq_len_gpu(&mut self) {
+        if let LayerState::KvCache { seq_len, .. } = self {
+            *seq_len += 1;
+        }
+    }
+
     /// Append K and V vectors `[n_kv_heads * head_dim]` compressed into FP8 E4M3FN.
     pub fn push_kv(&mut self, k: &[f32], v: &[f32]) {
         if let LayerState::KvCache {
@@ -245,9 +254,22 @@ impl LayerState {
                 let k_row = &k_fp8[off..off + head_dim];
                 let v_row = &v_fp8[off..off + head_dim];
 
-                let mut dot = 0.0f32;
-                for d in 0..head_dim {
+                let mut dot0 = 0.0f32;
+                let mut dot1 = 0.0f32;
+                let mut dot2 = 0.0f32;
+                let mut dot3 = 0.0f32;
+                let mut d = 0usize;
+                while d + 4 <= head_dim {
+                    dot0 += q_h[d] * lut[k_row[d] as usize];
+                    dot1 += q_h[d + 1] * lut[k_row[d + 1] as usize];
+                    dot2 += q_h[d + 2] * lut[k_row[d + 2] as usize];
+                    dot3 += q_h[d + 3] * lut[k_row[d + 3] as usize];
+                    d += 4;
+                }
+                let mut dot = (dot0 + dot1) + (dot2 + dot3);
+                while d < head_dim {
                     dot += q_h[d] * lut[k_row[d] as usize];
+                    d += 1;
                 }
                 let score = dot * ks * inv_sqrt_d;
                 let m_new = m_i.max(score);
@@ -257,8 +279,17 @@ impl LayerState {
                 m_i = m_new;
 
                 let pv = p * vs;
-                for d in 0..head_dim {
-                    out_h[d] = out_h[d] * alpha + pv * lut[v_row[d] as usize];
+                let mut dv = 0usize;
+                while dv + 4 <= head_dim {
+                    out_h[dv] = out_h[dv] * alpha + pv * lut[v_row[dv] as usize];
+                    out_h[dv + 1] = out_h[dv + 1] * alpha + pv * lut[v_row[dv + 1] as usize];
+                    out_h[dv + 2] = out_h[dv + 2] * alpha + pv * lut[v_row[dv + 2] as usize];
+                    out_h[dv + 3] = out_h[dv + 3] * alpha + pv * lut[v_row[dv + 3] as usize];
+                    dv += 4;
+                }
+                while dv < head_dim {
+                    out_h[dv] = out_h[dv] * alpha + pv * lut[v_row[dv] as usize];
+                    dv += 1;
                 }
             }
 

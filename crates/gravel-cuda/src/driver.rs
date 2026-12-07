@@ -4,10 +4,15 @@ use std::ptr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
-use gravel_core::{GpuProfile, GravelError, Result};
+use gravel_core::iq_tables::{
+    IQ1S_GRID, IQ2S_GRID, IQ2XS_GRID, IQ2XXS_GRID, IQ3S_GRID, IQ3XXS_GRID, KSIGNS_IQ2XS,
+    KVALUES_IQ4NL,
+};
+use gravel_core::{DType, GpuProfile, GravelError, Result};
 use libloading::{Library, Symbol};
 
 use crate::ptx::GRAVEL_KERNELS_PTX;
+use crate::ptx_ggml::GRAVEL_GGML_KERNELS_PTX;
 
 pub type CuResult = c_int;
 pub type CuDevice = c_int;
@@ -63,7 +68,9 @@ pub struct CudaDriver {
     cu_mem_free: unsafe extern "C" fn(CuDevicePtr) -> CuResult,
     cu_mem_host_alloc: unsafe extern "C" fn(*mut *mut c_void, usize, c_uint) -> CuResult,
     cu_mem_free_host: unsafe extern "C" fn(*mut c_void) -> CuResult,
+    #[allow(dead_code)]
     cu_memcpy_h_to_d: unsafe extern "C" fn(CuDevicePtr, *const c_void, usize) -> CuResult,
+    #[allow(dead_code)]
     cu_memcpy_d_to_h: unsafe extern "C" fn(*mut c_void, CuDevicePtr, usize) -> CuResult,
     cu_memcpy_h_to_d_async:
         unsafe extern "C" fn(CuDevicePtr, *const c_void, usize, CuStream) -> CuResult,
@@ -304,6 +311,7 @@ pub struct BlackwellRuntime {
     drv: Arc<CudaDriver>,
     ctx_handle: Arc<CudaContextHandle>,
     module: CuModule,
+    ggml_module: CuModule,
     pub compute_stream: CuStream,
     pub dma_stream: CuStream,
     pub profile: GpuProfile,
@@ -324,6 +332,34 @@ pub struct BlackwellRuntime {
     fn_zero_f32: CuFunction,
     fn_add_f32: CuFunction,
     fn_bw_copy: CuFunction,
+
+    // Native GGML 256-element K-quant & IQ-quant GPU GEMV kernels (zero CPU transcoding)
+    fn_iq1_s_gemv: CuFunction,
+    fn_iq2_xxs_gemv: CuFunction,
+    fn_iq2_xs_gemv: CuFunction,
+    fn_iq2_s_gemv: CuFunction,
+    fn_iq3_xxs_gemv: CuFunction,
+    fn_iq3_s_gemv: CuFunction,
+    fn_iq4_xs_gemv: CuFunction,
+    fn_q2_k_gemv: CuFunction,
+    fn_q4_k_gemv: CuFunction,
+    fn_q5_k_gemv: CuFunction,
+    fn_q6_k_gemv: CuFunction,
+
+    // Full-GPU Attention kernels (eliminates CPU GQA + 3/4 WDDM syncs per layer!)
+    fn_qk_norm_rope: CuFunction,
+    fn_kv_push_f16: CuFunction,
+    fn_flash_decode_gqa_f16: CuFunction,
+
+    // Resident L2-cached IQ lattice/sign lookup tables (~33 KiB total)
+    d_iq1s_grid: DeviceBuffer,
+    d_iq2xxs_grid: DeviceBuffer,
+    d_iq2xs_grid: DeviceBuffer,
+    d_iq2s_grid: DeviceBuffer,
+    d_iq3xxs_grid: DeviceBuffer,
+    d_iq3s_grid: DeviceBuffer,
+    d_ksigns_iq2xs: DeviceBuffer,
+    d_kvalues_iq4nl_f32: DeviceBuffer,
 }
 
 unsafe impl Send for BlackwellRuntime {}
@@ -339,7 +375,13 @@ impl BlackwellRuntime {
         cu_check(unsafe { (drv.cu_device_get)(&mut dev, ordinal) }, "cuDeviceGet")?;
 
         let mut ctx: CuContext = ptr::null_mut();
-        cu_check(unsafe { (drv.cu_ctx_create)(&mut ctx, 0, dev) }, "cuCtxCreate")?;
+        // CU_CTX_SCHED_SPIN (1) eliminates ~180-220 us Windows WDDM thread-sleep wakeup latency
+        // on every cuStreamSynchronize() during autoregressive MoE token decode!
+        const CU_CTX_SCHED_SPIN: c_uint = 1;
+        cu_check(
+            unsafe { (drv.cu_ctx_create)(&mut ctx, CU_CTX_SCHED_SPIN, dev) },
+            "cuCtxCreate",
+        )?;
 
         let mut free: usize = 0;
         let mut total: usize = 0;
@@ -359,61 +401,82 @@ impl BlackwellRuntime {
             "cuStreamCreate(dma)",
         )?;
 
-        let ptx_cstr = CString::new(GRAVEL_KERNELS_PTX)
-            .map_err(|_| GravelError::Config("PTX contains NUL byte".into()))?;
-        let mut module: CuModule = ptr::null_mut();
-        let mut err_buf = vec![0u8; 4096];
-        let mut err_len = err_buf.len();
-        // CU_JIT_ERROR_LOG_BUFFER = 5, CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES = 6
-        let mut opts = [5 as c_int, 6 as c_int];
-        let mut vals: [*mut c_void; 2] = [
-            err_buf.as_mut_ptr() as *mut c_void,
-            err_len as *mut c_void,
-        ];
-        let res = unsafe {
-            (drv.cu_module_load_data_ex)(
-                &mut module,
-                ptx_cstr.as_ptr() as *const c_void,
-                2,
-                opts.as_mut_ptr(),
-                vals.as_mut_ptr(),
-            )
+        let load_ptx_module = |ptx_src: &str, label: &str| -> Result<CuModule> {
+            let ptx_cstr = CString::new(ptx_src)
+                .map_err(|_| GravelError::Config(format!("{label} PTX contains NUL byte")))?;
+            let mut m: CuModule = ptr::null_mut();
+            let mut err_buf = vec![0u8; 8192];
+            let err_len = err_buf.len();
+            // CU_JIT_ERROR_LOG_BUFFER = 5, CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES = 6
+            let mut opts = [5 as c_int, 6 as c_int];
+            let mut vals: [*mut c_void; 2] = [
+                err_buf.as_mut_ptr() as *mut c_void,
+                err_len as *mut c_void,
+            ];
+            let res = unsafe {
+                (drv.cu_module_load_data_ex)(
+                    &mut m,
+                    ptx_cstr.as_ptr() as *const c_void,
+                    2,
+                    opts.as_mut_ptr(),
+                    vals.as_mut_ptr(),
+                )
+            };
+            if res != CUDA_SUCCESS {
+                let actual_len = (vals[1] as usize).min(err_buf.len());
+                let log = String::from_utf8_lossy(&err_buf[..actual_len]);
+                return Err(GravelError::Cuda {
+                    code: res,
+                    message: format!("{label} PTX JIT failed: {log}"),
+                });
+            }
+            Ok(m)
         };
-        if res != CUDA_SUCCESS {
-            err_len = vals[1] as usize;
-            let log = String::from_utf8_lossy(&err_buf[..err_len.min(err_buf.len())]);
-            return Err(GravelError::Cuda {
-                code: res,
-                message: format!("PTX JIT failed: {log}"),
-            });
-        }
 
-        let get_fn = |name: &str| -> Result<CuFunction> {
+        let module = load_ptx_module(GRAVEL_KERNELS_PTX, "core")?;
+        let ggml_module = load_ptx_module(GRAVEL_GGML_KERNELS_PTX, "ggml")?;
+
+        let get_fn = |m: CuModule, name: &str| -> Result<CuFunction> {
             let c = CString::new(name).unwrap();
             let mut f: CuFunction = ptr::null_mut();
             cu_check(
-                unsafe { (drv.cu_module_get_function)(&mut f, module, c.as_ptr()) },
+                unsafe { (drv.cu_module_get_function)(&mut f, m, c.as_ptr()) },
                 name,
             )?;
             Ok(f)
         };
 
-        let fn_nvfp4_gemv = get_fn("gravel_nvfp4_gemv")?;
-        let fn_nvfp4_gemv_scaled = get_fn("gravel_nvfp4_gemv_scaled")?;
-        let fn_nvfp4_gate_up_swiglu = get_fn("gravel_nvfp4_gate_up_swiglu")?;
-        let fn_q8_0_gemv = get_fn("gravel_q8_0_gemv")?;
-        let fn_q8_0_gemv_scaled = get_fn("gravel_q8_0_gemv_scaled")?;
-        let fn_q4_0_gemv = get_fn("gravel_q4_0_gemv")?;
-        let fn_q4_0_gemv_scaled = get_fn("gravel_q4_0_gemv_scaled")?;
-        let fn_f32_gemv = get_fn("gravel_f32_gemv")?;
-        let fn_f32_gemv_scaled = get_fn("gravel_f32_gemv_scaled")?;
-        let fn_rmsnorm = get_fn("gravel_rmsnorm")?;
-        let fn_swiglu = get_fn("gravel_swiglu")?;
-        let fn_geglu = get_fn("gravel_geglu")?;
-        let fn_axpy = get_fn("gravel_axpy")?;
-        let fn_zero_f32 = get_fn("gravel_zero_f32")?;
-        let fn_add_f32 = get_fn("gravel_add_f32")?;
-        let fn_bw_copy = get_fn("gravel_bw_copy")?;
+        let fn_nvfp4_gemv = get_fn(module, "gravel_nvfp4_gemv")?;
+        let fn_nvfp4_gemv_scaled = get_fn(module, "gravel_nvfp4_gemv_scaled")?;
+        let fn_nvfp4_gate_up_swiglu = get_fn(module, "gravel_nvfp4_gate_up_swiglu")?;
+        let fn_q8_0_gemv = get_fn(module, "gravel_q8_0_gemv")?;
+        let fn_q8_0_gemv_scaled = get_fn(module, "gravel_q8_0_gemv_scaled")?;
+        let fn_q4_0_gemv = get_fn(module, "gravel_q4_0_gemv")?;
+        let fn_q4_0_gemv_scaled = get_fn(module, "gravel_q4_0_gemv_scaled")?;
+        let fn_f32_gemv = get_fn(module, "gravel_f32_gemv")?;
+        let fn_f32_gemv_scaled = get_fn(module, "gravel_f32_gemv_scaled")?;
+        let fn_rmsnorm = get_fn(module, "gravel_rmsnorm")?;
+        let fn_swiglu = get_fn(module, "gravel_swiglu")?;
+        let fn_geglu = get_fn(module, "gravel_geglu")?;
+        let fn_axpy = get_fn(module, "gravel_axpy")?;
+        let fn_zero_f32 = get_fn(module, "gravel_zero_f32")?;
+        let fn_add_f32 = get_fn(module, "gravel_add_f32")?;
+        let fn_bw_copy = get_fn(module, "gravel_bw_copy")?;
+
+        let fn_iq1_s_gemv = get_fn(ggml_module, "gravel_iq1_s_gemv")?;
+        let fn_iq2_xxs_gemv = get_fn(ggml_module, "gravel_iq2_xxs_gemv")?;
+        let fn_iq2_xs_gemv = get_fn(ggml_module, "gravel_iq2_xs_gemv")?;
+        let fn_iq2_s_gemv = get_fn(ggml_module, "gravel_iq2_s_gemv")?;
+        let fn_iq3_xxs_gemv = get_fn(ggml_module, "gravel_iq3_xxs_gemv")?;
+        let fn_iq3_s_gemv = get_fn(ggml_module, "gravel_iq3_s_gemv")?;
+        let fn_iq4_xs_gemv = get_fn(ggml_module, "gravel_iq4_xs_gemv")?;
+        let fn_q2_k_gemv = get_fn(ggml_module, "gravel_q2_k_gemv")?;
+        let fn_q4_k_gemv = get_fn(ggml_module, "gravel_q4_k_gemv")?;
+        let fn_q5_k_gemv = get_fn(ggml_module, "gravel_q5_k_gemv")?;
+        let fn_q6_k_gemv = get_fn(ggml_module, "gravel_q6_k_gemv")?;
+        let fn_qk_norm_rope = get_fn(ggml_module, "gravel_qk_norm_rope")?;
+        let fn_kv_push_f16 = get_fn(ggml_module, "gravel_kv_push_f16")?;
+        let fn_flash_decode_gqa_f16 = get_fn(ggml_module, "gravel_flash_decode_gqa_f16")?;
 
         let ctx_id = NEXT_CTX_ID.fetch_add(1, Ordering::Relaxed);
         BOUND_CTX_ID.with(|c| c.set(ctx_id));
@@ -423,10 +486,61 @@ impl BlackwellRuntime {
             id: ctx_id,
         });
 
+        // Upload the 8 static GGML IQ lookup tables (~33 KiB total) once for L2-resident reads
+        let upload_table = |bytes: &[u8]| -> Result<DeviceBuffer> {
+            let mut ptr_dev: CuDevicePtr = 0;
+            cu_check(
+                unsafe { (drv.cu_mem_alloc)(&mut ptr_dev, bytes.len().max(4)) },
+                "cuMemAlloc(iq_table)",
+            )?;
+            let buf = DeviceBuffer {
+                ctx_handle: Arc::clone(&ctx_handle),
+                ptr: ptr_dev,
+                len: bytes.len(),
+                owns_mem: true,
+            };
+            cu_check(
+                unsafe {
+                    (drv.cu_memcpy_h_to_d_async)(
+                        buf.ptr,
+                        bytes.as_ptr() as *const c_void,
+                        bytes.len(),
+                        compute_stream,
+                    )
+                },
+                "cuMemcpyHtoDAsync(iq_table)",
+            )?;
+            cu_check(
+                unsafe { (drv.cu_stream_synchronize)(compute_stream) },
+                "sync_compute(iq_table)",
+            )?;
+            Ok(buf)
+        };
+        let as_bytes = |slice: &[u64]| -> &[u8] {
+            unsafe { std::slice::from_raw_parts(slice.as_ptr() as *const u8, std::mem::size_of_val(slice)) }
+        };
+        let as_bytes_u32 = |slice: &[u32]| -> &[u8] {
+            unsafe { std::slice::from_raw_parts(slice.as_ptr() as *const u8, std::mem::size_of_val(slice)) }
+        };
+        let kvalues_f32: [f32; 16] = KVALUES_IQ4NL.map(|v| v as f32);
+        let kvalues_bytes = unsafe {
+            std::slice::from_raw_parts(kvalues_f32.as_ptr() as *const u8, std::mem::size_of_val(&kvalues_f32))
+        };
+
+        let d_iq1s_grid = upload_table(as_bytes(&IQ1S_GRID))?;
+        let d_iq2xxs_grid = upload_table(as_bytes(&IQ2XXS_GRID))?;
+        let d_iq2xs_grid = upload_table(as_bytes(&IQ2XS_GRID))?;
+        let d_iq2s_grid = upload_table(as_bytes(&IQ2S_GRID))?;
+        let d_iq3xxs_grid = upload_table(as_bytes_u32(&IQ3XXS_GRID))?;
+        let d_iq3s_grid = upload_table(as_bytes_u32(&IQ3S_GRID))?;
+        let d_ksigns_iq2xs = upload_table(&KSIGNS_IQ2XS)?;
+        let d_kvalues_iq4nl_f32 = upload_table(kvalues_bytes)?;
+
         Ok(Self {
             drv,
             ctx_handle,
             module,
+            ggml_module,
             compute_stream,
             dma_stream,
             profile,
@@ -446,6 +560,28 @@ impl BlackwellRuntime {
             fn_zero_f32,
             fn_add_f32,
             fn_bw_copy,
+            fn_iq1_s_gemv,
+            fn_iq2_xxs_gemv,
+            fn_iq2_xs_gemv,
+            fn_iq2_s_gemv,
+            fn_iq3_xxs_gemv,
+            fn_iq3_s_gemv,
+            fn_iq4_xs_gemv,
+            fn_q2_k_gemv,
+            fn_q4_k_gemv,
+            fn_q5_k_gemv,
+            fn_q6_k_gemv,
+            fn_qk_norm_rope,
+            fn_kv_push_f16,
+            fn_flash_decode_gqa_f16,
+            d_iq1s_grid,
+            d_iq2xxs_grid,
+            d_iq2xs_grid,
+            d_iq2s_grid,
+            d_iq3xxs_grid,
+            d_iq3s_grid,
+            d_ksigns_iq2xs,
+            d_kvalues_iq4nl_f32,
         })
     }
 
@@ -498,11 +634,24 @@ impl BlackwellRuntime {
     }
 
     pub fn upload(&self, dst: &DeviceBuffer, src: &[u8]) -> Result<()> {
+        if src.is_empty() {
+            return Ok(());
+        }
         self.bind_current()?;
+        // Issue on compute_stream (CU_STREAM_NON_BLOCKING) so subsequent kernels on
+        // compute_stream are strictly ordered after the H2D transfer completes.
         cu_check(
-            unsafe { (self.drv.cu_memcpy_h_to_d)(dst.ptr, src.as_ptr() as *const c_void, src.len()) },
-            "cuMemcpyHtoD",
-        )
+            unsafe {
+                (self.drv.cu_memcpy_h_to_d_async)(
+                    dst.ptr,
+                    src.as_ptr() as *const c_void,
+                    src.len(),
+                    self.compute_stream,
+                )
+            },
+            "cuMemcpyHtoDAsync(upload)",
+        )?;
+        self.sync_compute()
     }
 
     pub fn upload_async_dma(&self, dst: &DeviceBuffer, src: &PinnedHostBuffer, bytes: usize) -> Result<()> {
@@ -520,12 +669,73 @@ impl BlackwellRuntime {
         )
     }
 
-    pub fn download(&self, src: &DeviceBuffer, dst: &mut [u8]) -> Result<()> {
+    /// Asynchronously upload raw bytes from a page-locked `PinnedHostBuffer` directly onto
+    /// `compute_stream` (13+ GB/s PCIe DMA, strictly ordered before subsequent compute kernels).
+    pub fn upload_bytes_compute_async(
+        &self,
+        dst: &DeviceBuffer,
+        src: &PinnedHostBuffer,
+        bytes: usize,
+    ) -> Result<()> {
+        if bytes == 0 {
+            return Ok(());
+        }
         self.bind_current()?;
         cu_check(
-            unsafe { (self.drv.cu_memcpy_d_to_h)(dst.as_mut_ptr() as *mut c_void, src.ptr, dst.len()) },
-            "cuMemcpyDtoH",
+            unsafe {
+                (self.drv.cu_memcpy_h_to_d_async)(
+                    dst.ptr,
+                    src.ptr as *const c_void,
+                    bytes,
+                    self.compute_stream,
+                )
+            },
+            "cuMemcpyHtoDAsync(bytes_compute)",
         )
+    }
+
+    /// Asynchronously download raw bytes from `src` into a page-locked `PinnedHostBuffer`
+    /// on `compute_stream` (13+ GB/s PCIe D2H DMA for fast Exclusive Victim Cache demotion!).
+    pub fn download_bytes_compute_async(
+        &self,
+        src: &DeviceBuffer,
+        dst: &mut PinnedHostBuffer,
+        bytes: usize,
+    ) -> Result<()> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        self.bind_current()?;
+        cu_check(
+            unsafe {
+                (self.drv.cu_memcpy_d_to_h_async)(
+                    dst.ptr as *mut c_void,
+                    src.ptr,
+                    bytes,
+                    self.compute_stream,
+                )
+            },
+            "cuMemcpyDtoHAsync(bytes_compute)",
+        )
+    }
+
+    pub fn download(&self, src: &DeviceBuffer, dst: &mut [u8]) -> Result<()> {
+        if dst.is_empty() {
+            return Ok(());
+        }
+        self.bind_current()?;
+        cu_check(
+            unsafe {
+                (self.drv.cu_memcpy_d_to_h_async)(
+                    dst.as_mut_ptr() as *mut c_void,
+                    src.ptr,
+                    dst.len(),
+                    self.compute_stream,
+                )
+            },
+            "cuMemcpyDtoHAsync(download)",
+        )?;
+        self.sync_compute()
     }
 
     pub fn download_f32(&self, src: &DeviceBuffer, dst: &mut [f32]) -> Result<()> {
@@ -1251,6 +1461,296 @@ impl BlackwellRuntime {
         )
     }
 
+    /// Returns true if Gravel has a native zero-transcode Blackwell PTX GPU kernel
+    /// for `(dtype, cols)` (meaning raw GGUF bytes can be DMA'd directly to VRAM!).
+    #[inline]
+    pub fn supports_native_gpu_dtype(dtype: DType, cols: usize) -> bool {
+        match dtype {
+            DType::NVFP4 | DType::Q8_0 | DType::Q4_0 | DType::F32 => true,
+            DType::IQ1S
+            | DType::IQ2XXS
+            | DType::IQ2XS
+            | DType::IQ2S
+            | DType::IQ3XXS
+            | DType::IQ3S
+            | DType::IQ4XS
+            | DType::Q2_K
+            | DType::Q4_K
+            | DType::Q5_K
+            | DType::Q6_K => cols >= 256 && cols % 256 == 0,
+            _ => false,
+        }
+    }
+
+    /// Unified native GPU GEMV dispatcher (`y[row] = scale * dot(W[row], x)`) on `compute_stream`.
+    /// Supports NVFP4, Q8_0, Q4_0, F32, and all 11 GGML 256-elem K-quant / IQ-quant formats
+    /// with zero CPU transcoding!
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_gemv_native(
+        &self,
+        dtype: DType,
+        w: &DeviceBuffer,
+        x: &DeviceBuffer,
+        y: &DeviceBuffer,
+        rows: u32,
+        cols: u32,
+        scale: f32,
+    ) -> Result<()> {
+        if rows == 0 {
+            return Ok(());
+        }
+        match dtype {
+            DType::NVFP4 => return self.launch_nvfp4_gemv_scaled(w, x, y, rows, cols, scale),
+            DType::Q8_0 => return self.launch_q8_0_gemv_scaled(w, x, y, rows, cols, scale),
+            DType::Q4_0 => return self.launch_q4_0_gemv_scaled(w, x, y, rows, cols, scale),
+            DType::F32 => return self.launch_f32_gemv_scaled(w, x, y, rows, cols, scale),
+            _ => {}
+        }
+        if cols < 256 || cols % 256 != 0 {
+            return Err(GravelError::UnsupportedQuant(format!(
+                "native GGML GPU kernel for {:?} requires cols % 256 == 0, got cols={cols}",
+                dtype
+            )));
+        }
+        self.bind_current()?;
+        let mut w_ptr = w.ptr;
+        let mut x_ptr = x.ptr;
+        let mut y_ptr = y.ptr;
+        let mut r = rows;
+        let mut c = cols;
+        let mut s = scale;
+        let (func, mut t1, mut t2, op) = match dtype {
+            DType::IQ1S => (self.fn_iq1_s_gemv, self.d_iq1s_grid.ptr, 0u64, "launch_iq1_s_gemv"),
+            DType::IQ2XXS => (
+                self.fn_iq2_xxs_gemv,
+                self.d_iq2xxs_grid.ptr,
+                self.d_ksigns_iq2xs.ptr,
+                "launch_iq2_xxs_gemv",
+            ),
+            DType::IQ2XS => (
+                self.fn_iq2_xs_gemv,
+                self.d_iq2xs_grid.ptr,
+                self.d_ksigns_iq2xs.ptr,
+                "launch_iq2_xs_gemv",
+            ),
+            DType::IQ2S => (self.fn_iq2_s_gemv, self.d_iq2s_grid.ptr, 0u64, "launch_iq2_s_gemv"),
+            DType::IQ3XXS => (
+                self.fn_iq3_xxs_gemv,
+                self.d_iq3xxs_grid.ptr,
+                self.d_ksigns_iq2xs.ptr,
+                "launch_iq3_xxs_gemv",
+            ),
+            DType::IQ3S => (self.fn_iq3_s_gemv, self.d_iq3s_grid.ptr, 0u64, "launch_iq3_s_gemv"),
+            DType::IQ4XS => (
+                self.fn_iq4_xs_gemv,
+                self.d_kvalues_iq4nl_f32.ptr,
+                0u64,
+                "launch_iq4_xs_gemv",
+            ),
+            DType::Q2_K => (self.fn_q2_k_gemv, 0u64, 0u64, "launch_q2_k_gemv"),
+            DType::Q4_K => (self.fn_q4_k_gemv, 0u64, 0u64, "launch_q4_k_gemv"),
+            DType::Q5_K => (self.fn_q5_k_gemv, 0u64, 0u64, "launch_q5_k_gemv"),
+            DType::Q6_K => (self.fn_q6_k_gemv, 0u64, 0u64, "launch_q6_k_gemv"),
+            other => {
+                return Err(GravelError::UnsupportedQuant(format!(
+                    "no native GPU GEMV kernel for {:?}",
+                    other
+                )))
+            }
+        };
+        let mut params: [*mut c_void; 8] = [
+            &mut w_ptr as *mut _ as *mut c_void,
+            &mut x_ptr as *mut _ as *mut c_void,
+            &mut y_ptr as *mut _ as *mut c_void,
+            &mut r as *mut _ as *mut c_void,
+            &mut c as *mut _ as *mut c_void,
+            &mut s as *mut _ as *mut c_void,
+            &mut t1 as *mut _ as *mut c_void,
+            &mut t2 as *mut _ as *mut c_void,
+        ];
+        let blocks = rows.div_ceil(4);
+        cu_check(
+            unsafe {
+                (self.drv.cu_launch_kernel)(
+                    func,
+                    blocks, 1, 1,
+                    128, 1, 1,
+                    0,
+                    self.compute_stream,
+                    params.as_mut_ptr(),
+                    ptr::null_mut(),
+                )
+            },
+            op,
+        )
+    }
+
+    /// Launch fused per-head QK-RMSNorm + RoPE (Interleaved or NeoX, optional NoPE) in-place on GPU.
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_qk_norm_rope(
+        &self,
+        vec: &DeviceBuffer,
+        norm_w: Option<&DeviceBuffer>,
+        n_heads: u32,
+        head_dim: u32,
+        rotary_dim: u32,
+        pos: u32,
+        eps: f32,
+        norm_offset: f32,
+        rope_theta: f32,
+        apply_rope: bool,
+        is_neox: bool,
+    ) -> Result<()> {
+        if n_heads == 0 || (norm_w.is_none() && !apply_rope) {
+            return Ok(());
+        }
+        self.bind_current()?;
+        let mut v_ptr = vec.ptr;
+        let mut nw_ptr = norm_w.map(|b| b.ptr).unwrap_or(0);
+        let mut nh = n_heads;
+        let mut hd = head_dim;
+        let mut rd = rotary_dim;
+        let mut p = pos;
+        let mut e = eps;
+        let mut no = norm_offset;
+        let mut th = rope_theta;
+        let mut fl: u32 = (apply_rope as u32) | ((is_neox as u32) << 1);
+        let mut params: [*mut c_void; 10] = [
+            &mut v_ptr as *mut _ as *mut c_void,
+            &mut nw_ptr as *mut _ as *mut c_void,
+            &mut nh as *mut _ as *mut c_void,
+            &mut hd as *mut _ as *mut c_void,
+            &mut rd as *mut _ as *mut c_void,
+            &mut p as *mut _ as *mut c_void,
+            &mut e as *mut _ as *mut c_void,
+            &mut no as *mut _ as *mut c_void,
+            &mut th as *mut _ as *mut c_void,
+            &mut fl as *mut _ as *mut c_void,
+        ];
+        cu_check(
+            unsafe {
+                (self.drv.cu_launch_kernel)(
+                    self.fn_qk_norm_rope,
+                    n_heads, 1, 1,
+                    32, 1, 1,
+                    0,
+                    self.compute_stream,
+                    params.as_mut_ptr(),
+                    ptr::null_mut(),
+                )
+            },
+            "launch_qk_norm_rope",
+        )
+    }
+
+    /// Push FP32 K and V vectors into the per-layer FP16 GPU KV-cache ring buffer at `slot`.
+    pub fn launch_kv_push_f16(
+        &self,
+        k: &DeviceBuffer,
+        v: &DeviceBuffer,
+        k_cache: &DeviceBuffer,
+        v_cache: &DeviceBuffer,
+        kv_dim: u32,
+        slot: u32,
+    ) -> Result<()> {
+        if kv_dim == 0 {
+            return Ok(());
+        }
+        self.bind_current()?;
+        let mut kp = k.ptr;
+        let mut vp = v.ptr;
+        let mut kcp = k_cache.ptr;
+        let mut vcp = v_cache.ptr;
+        let mut kd = kv_dim;
+        let mut sl = slot;
+        let mut params: [*mut c_void; 6] = [
+            &mut kp as *mut _ as *mut c_void,
+            &mut vp as *mut _ as *mut c_void,
+            &mut kcp as *mut _ as *mut c_void,
+            &mut vcp as *mut _ as *mut c_void,
+            &mut kd as *mut _ as *mut c_void,
+            &mut sl as *mut _ as *mut c_void,
+        ];
+        let blocks = kv_dim.div_ceil(256);
+        cu_check(
+            unsafe {
+                (self.drv.cu_launch_kernel)(
+                    self.fn_kv_push_f16,
+                    blocks, 1, 1,
+                    256, 1, 1,
+                    0,
+                    self.compute_stream,
+                    params.as_mut_ptr(),
+                    ptr::null_mut(),
+                )
+            },
+            "launch_kv_push_f16",
+        )
+    }
+
+    /// Launch online Flash-Decode GQA on GPU against the per-layer FP16 KV-cache
+    /// (with optional Flint 1.1 learned attention sinks). Supports any `head_dim <= 256`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_flash_decode_gqa_f16(
+        &self,
+        q: &DeviceBuffer,
+        k_cache: &DeviceBuffer,
+        v_cache: &DeviceBuffer,
+        sinks: Option<&DeviceBuffer>,
+        out: &DeviceBuffer,
+        n_heads: u32,
+        n_kv_heads: u32,
+        head_dim: u32,
+        max_slots: u32,
+        start_pos: u32,
+        seq_len: u32,
+    ) -> Result<()> {
+        if n_heads == 0 || head_dim == 0 {
+            return Ok(());
+        }
+        self.bind_current()?;
+        let mut qp = q.ptr;
+        let mut kcp = k_cache.ptr;
+        let mut vcp = v_cache.ptr;
+        let mut sp = sinks.map(|b| b.ptr).unwrap_or(0);
+        let mut op = out.ptr;
+        let mut nh = n_heads;
+        let mut nkv = n_kv_heads;
+        let mut hd = head_dim;
+        let mut ms = max_slots;
+        let mut st = start_pos;
+        let mut sl = seq_len;
+        let mut inv_sd = 1.0f32 / (head_dim as f32).sqrt();
+        let mut params: [*mut c_void; 12] = [
+            &mut qp as *mut _ as *mut c_void,
+            &mut kcp as *mut _ as *mut c_void,
+            &mut vcp as *mut _ as *mut c_void,
+            &mut sp as *mut _ as *mut c_void,
+            &mut op as *mut _ as *mut c_void,
+            &mut nh as *mut _ as *mut c_void,
+            &mut nkv as *mut _ as *mut c_void,
+            &mut hd as *mut _ as *mut c_void,
+            &mut ms as *mut _ as *mut c_void,
+            &mut st as *mut _ as *mut c_void,
+            &mut sl as *mut _ as *mut c_void,
+            &mut inv_sd as *mut _ as *mut c_void,
+        ];
+        cu_check(
+            unsafe {
+                (self.drv.cu_launch_kernel)(
+                    self.fn_flash_decode_gqa_f16,
+                    n_heads, 1, 1,
+                    32, 1, 1,
+                    0,
+                    self.compute_stream,
+                    params.as_mut_ptr(),
+                    ptr::null_mut(),
+                )
+            },
+            "launch_flash_decode_gqa_f16",
+        )
+    }
+
     /// Measure real GPU GDDR7 VRAM bandwidth (GB/s) and Async PCIe H2D DMA speed (GB/s)
     /// using hardware CUDA events!
     pub fn benchmark_hardware(&self) -> Result<BlackwellBenchResult> {
@@ -1372,6 +1872,7 @@ impl Drop for BlackwellRuntime {
             let _ = (self.drv.cu_stream_destroy)(self.compute_stream);
             let _ = (self.drv.cu_stream_destroy)(self.dma_stream);
             let _ = (self.drv.cu_module_unload)(self.module);
+            let _ = (self.drv.cu_module_unload)(self.ggml_module);
         }
     }
 }
@@ -2061,5 +2562,355 @@ mod tests {
                 rows, cols, us_sep, us_fused, gb_fused, us_sep / us_fused
             );
         }
+    }
+
+    #[test]
+    fn test_all_11_ggml_native_gpu_kernels_against_cpu_oracle() {
+        if CudaDriver::load().is_err() {
+            eprintln!("Skipping native GGML GPU oracle test: no NVIDIA driver available");
+            return;
+        }
+        let rt = BlackwellRuntime::new(0).expect("BlackwellRuntime::new(0) should load core + ggml PTX");
+        eprintln!(
+            "=== Gravel v3 Native GGML 11-Kernel GPU vs CPU Oracle on {} ({}) ===",
+            rt.profile.name,
+            rt.profile.sm_arch()
+        );
+
+        let all_dtypes = [
+            DType::IQ1S,
+            DType::IQ2XXS,
+            DType::IQ2XS,
+            DType::IQ2S,
+            DType::IQ3XXS,
+            DType::IQ3S,
+            DType::IQ4XS,
+            DType::Q2_K,
+            DType::Q4_K,
+            DType::Q5_K,
+            DType::Q6_K,
+        ];
+
+        // Deterministic PRNG helper to fill realistic valid GGML superblocks (no NaN/Inf f16 scales)
+        let make_blocks = |dtype: DType, rows: usize, cols: usize, seed_init: u64| -> Vec<u8> {
+            let nb = cols / 256;
+            let bsize = dtype.block_bytes();
+            let mut buf = vec![0u8; rows * nb * bsize];
+            let mut s = seed_init;
+            let mut next_u8 = || -> u8 {
+                s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                (s >> 33) as u8
+            };
+            // Valid small finite f16 values (~0.004 .. ~0.125, positive or negative)
+            let write_f16 = |blk: &mut [u8], off: usize, v: u8| {
+                let sign: u16 = if (v & 0x80) != 0 { 0x8000 } else { 0 };
+                // exponent 8..11 (2^-7 .. 2^-4), mantissa from v
+                let exp: u16 = (8 + ((v as u16 >> 4) & 3)) << 10;
+                let mant: u16 = ((v as u16) & 0x0f) << 6;
+                let bits = sign | exp | mant;
+                blk[off] = (bits & 0xff) as u8;
+                blk[off + 1] = (bits >> 8) as u8;
+            };
+            for r in 0..rows {
+                for b in 0..nb {
+                    let off = (r * nb + b) * bsize;
+                    let blk = &mut buf[off..off + bsize];
+                    for byte in blk.iter_mut() {
+                        *byte = next_u8();
+                    }
+                    let sv0 = next_u8();
+                    let sv1 = next_u8();
+                    match dtype {
+                        DType::IQ1S
+                        | DType::IQ2XXS
+                        | DType::IQ2XS
+                        | DType::IQ2S
+                        | DType::IQ3XXS
+                        | DType::IQ3S
+                        | DType::IQ4XS => {
+                            write_f16(blk, 0, sv0);
+                        }
+                        DType::Q2_K => {
+                            write_f16(blk, 80, sv0);
+                            write_f16(blk, 82, sv1);
+                        }
+                        DType::Q4_K | DType::Q5_K => {
+                            write_f16(blk, 0, sv0);
+                            write_f16(blk, 2, sv1);
+                        }
+                        DType::Q6_K => {
+                            write_f16(blk, 208, sv0);
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+            }
+            buf
+        };
+
+        // 1. Accuracy oracle at non-multiple-of-4 rows=67, cols=512 AND Flint expert shape 512x2048
+        for &(rows, cols, scale) in &[(67usize, 512usize, 1.0f32), (512usize, 2048usize, 0.37f32)] {
+            let x: Vec<f32> = (0..cols)
+                .map(|i| (((i * 7 + 3) % 29) as f32 - 14.0) * 0.09)
+                .collect();
+            let d_x = rt.alloc_device(cols * 4).unwrap();
+            let d_y = rt.alloc_device(rows * 4).unwrap();
+            rt.upload_f32(&d_x, &x).unwrap();
+
+            for (idx, &dtype) in all_dtypes.iter().enumerate() {
+                assert!(BlackwellRuntime::supports_native_gpu_dtype(dtype, cols));
+                let w = make_blocks(dtype, rows, cols, 0xCAFE_BABE + idx as u64 * 997 + cols as u64);
+                let mut y_cpu = vec![0.0f32; rows];
+                matvec_quantized_cpu(dtype, &w, rows, cols, &x, &mut y_cpu).unwrap();
+                for v in &mut y_cpu {
+                    *v *= scale;
+                }
+
+                let d_w = rt.alloc_device(w.len()).unwrap();
+                rt.upload(&d_w, &w).unwrap();
+                rt.launch_gemv_native(dtype, &d_w, &d_x, &d_y, rows as u32, cols as u32, scale)
+                    .unwrap();
+                rt.sync_compute().unwrap();
+                let mut y_gpu = vec![0.0f32; rows];
+                rt.download_f32(&d_y, &mut y_gpu).unwrap();
+
+                let mut max_abs_err = 0.0f32;
+                let mut max_rel_err = 0.0f32;
+                let mut worst_row = 0usize;
+                let mut non_finite = 0usize;
+                for r in 0..rows {
+                    if !y_gpu[r].is_finite() || !y_cpu[r].is_finite() {
+                        non_finite += 1;
+                        if non_finite <= 2 {
+                            eprintln!("  [NON-FINITE] {dtype:?} ({rows}x{cols}) row {r}: cpu={} gpu={}", y_cpu[r], y_gpu[r]);
+                        }
+                        continue;
+                    }
+                    let diff = (y_cpu[r] - y_gpu[r]).abs();
+                    let rel = diff / y_cpu[r].abs().max(1.0);
+                    if diff > max_abs_err {
+                        max_abs_err = diff;
+                        max_rel_err = rel;
+                        worst_row = r;
+                    }
+                }
+                eprintln!(
+                    "  [{:<4}] {:<8} ({:3}x{:<4}) | non_fin={:<3} | max_err={:.2e} rel={:.2e} (row {}: cpu={:.5} gpu={:.5})",
+                    if non_finite == 0 && max_rel_err < 1e-3 && max_abs_err < 5e-3 { "PASS" } else { "FAIL" },
+                    format!("{dtype:?}"),
+                    rows, cols,
+                    non_finite,
+                    max_abs_err,
+                    max_rel_err,
+                    worst_row,
+                    y_cpu[worst_row],
+                    y_gpu[worst_row]
+                );
+
+                assert_eq!(non_finite, 0, "{dtype:?} ({rows}x{cols}) produced {non_finite} non-finite outputs");
+                assert!(
+                    max_rel_err < 1e-3 && max_abs_err < 1e-2,
+                    "{dtype:?} ({rows}x{cols}) GPU/CPU mismatch at row {worst_row}: cpu={} gpu={} abs_err={max_abs_err} rel_err={max_rel_err}",
+                    y_cpu[worst_row],
+                    y_gpu[worst_row]
+                );
+                if rows == 512 && cols == 2048 {
+                    let iters = 40;
+                    let t0 = std::time::Instant::now();
+                    for _ in 0..iters {
+                        rt.launch_gemv_native(dtype, &d_w, &d_x, &d_y, rows as u32, cols as u32, scale)
+                            .unwrap();
+                    }
+                    rt.sync_compute().unwrap();
+                    let us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+                    let eff_gbps = (w.len() as f64) / (us * 1e3);
+                    eprintln!(
+                        "  {:<8} | 512x2048 ({:6} B) | max_err={:.2e} | {:5.1} us | {:5.1} GB/s",
+                        format!("{dtype:?}"),
+                        w.len(),
+                        max_abs_err,
+                        us,
+                        eff_gbps
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_gpu_attention_kernels_against_cpu_oracle() {
+        use gravel_core::{apply_rope, RopeStyle};
+
+        if CudaDriver::load().is_err() {
+            eprintln!("Skipping GPU attention oracle test: no NVIDIA driver available");
+            return;
+        }
+        let rt = BlackwellRuntime::new(0).unwrap();
+
+        let n_heads = 32usize;
+        let n_kv_heads = 4usize;
+        let head_dim = 128usize;
+        let rot_dim = 128usize;
+        let max_slots = 512usize;
+        let seq_len = 128usize;
+        let q_dim = n_heads * head_dim;
+        let kv_dim = n_kv_heads * head_dim;
+
+        // 1. Test QK-Norm + RoPE (NeoX + Interleaved)
+        let norm_w: Vec<f32> = (0..head_dim).map(|i| 0.8 + (i as f32) * 0.004).collect();
+        let d_nw = rt.alloc_device(head_dim * 4).unwrap();
+        rt.upload_f32(&d_nw, &norm_w).unwrap();
+
+        for (style, is_neox) in [(RopeStyle::NeoX, true), (RopeStyle::Interleaved, false)] {
+            let mut q_cpu: Vec<f32> = (0..q_dim)
+                .map(|i| (((i * 13 + 7) % 31) as f32 - 15.0) * 0.11)
+                .collect();
+            let d_q = rt.alloc_device(q_dim * 4).unwrap();
+            rt.upload_f32(&d_q, &q_cpu).unwrap();
+
+            // CPU oracle: per-head rmsnorm + apply_rope
+            let mut tmp = vec![0.0f32; head_dim];
+            for h in 0..n_heads {
+                let off = h * head_dim;
+                rmsnorm(&q_cpu[off..off + head_dim], &norm_w, 1e-6, 0.0, &mut tmp);
+                q_cpu[off..off + head_dim].copy_from_slice(&tmp);
+            }
+            apply_rope(&mut q_cpu, n_heads, head_dim, rot_dim, 73, 10000.0, style);
+
+            rt.launch_qk_norm_rope(
+                &d_q,
+                Some(&d_nw),
+                n_heads as u32,
+                head_dim as u32,
+                rot_dim as u32,
+                73,
+                1e-6,
+                0.0,
+                10000.0,
+                true,
+                is_neox,
+            )
+            .unwrap();
+            rt.sync_compute().unwrap();
+            let mut q_gpu = vec![0.0f32; q_dim];
+            rt.download_f32(&d_q, &mut q_gpu).unwrap();
+
+            let mut max_err = 0.0f32;
+            for i in 0..q_dim {
+                max_err = max_err.max((q_cpu[i] - q_gpu[i]).abs());
+            }
+            assert!(max_err < 1e-3, "QK-Norm+RoPE ({style:?}) mismatch: max_err={max_err}");
+        }
+
+        // 2. Test KV-Push FP16 + Flash-Decode GQA (with attention sinks!)
+        let d_kc = rt.alloc_device(max_slots * kv_dim * 2).unwrap();
+        let d_vc = rt.alloc_device(max_slots * kv_dim * 2).unwrap();
+        let d_k = rt.alloc_device(kv_dim * 4).unwrap();
+        let d_v = rt.alloc_device(kv_dim * 4).unwrap();
+        let d_q = rt.alloc_device(q_dim * 4).unwrap();
+        let d_out = rt.alloc_device(q_dim * 4).unwrap();
+
+        let sinks: Vec<f32> = (0..n_heads).map(|h| (h as f32 - 16.0) * 0.05).collect();
+        let d_sinks = rt.alloc_device(n_heads * 4).unwrap();
+        rt.upload_f32(&d_sinks, &sinks).unwrap();
+
+        let mut k_hist: Vec<Vec<f32>> = Vec::with_capacity(seq_len);
+        let mut v_hist: Vec<Vec<f32>> = Vec::with_capacity(seq_len);
+        for pos in 0..seq_len {
+            let k: Vec<f32> = (0..kv_dim)
+                .map(|i| (((pos * 17 + i * 5 + 3) % 29) as f32 - 14.0) * 0.09)
+                .collect();
+            let v: Vec<f32> = (0..kv_dim)
+                .map(|i| (((pos * 23 + i * 7 + 1) % 31) as f32 - 15.0) * 0.08)
+                .collect();
+            rt.upload_f32(&d_k, &k).unwrap();
+            rt.upload_f32(&d_v, &v).unwrap();
+            rt.launch_kv_push_f16(&d_k, &d_v, &d_kc, &d_vc, kv_dim as u32, (pos % max_slots) as u32)
+                .unwrap();
+            k_hist.push(k);
+            v_hist.push(v);
+        }
+
+        let q: Vec<f32> = (0..q_dim)
+            .map(|i| (((i * 11 + 5) % 23) as f32 - 11.0) * 0.1)
+            .collect();
+        rt.upload_f32(&d_q, &q).unwrap();
+
+        // CPU FP32 oracle with attention sinks
+        let group = n_heads / n_kv_heads;
+        let inv_sd = 1.0f32 / (head_dim as f32).sqrt();
+        let mut out_cpu = vec![0.0f32; q_dim];
+        for h in 0..n_heads {
+            let kvh = h / group;
+            let qh = &q[h * head_dim..(h + 1) * head_dim];
+            let mut m_i = sinks[h];
+            let mut l_i = 1.0f32;
+            let mut acc = vec![0.0f32; head_dim];
+            for pos in 0..seq_len {
+                let kh = &k_hist[pos][kvh * head_dim..(kvh + 1) * head_dim];
+                let vh = &v_hist[pos][kvh * head_dim..(kvh + 1) * head_dim];
+                let dot: f32 = qh.iter().zip(kh.iter()).map(|(a, b)| a * b).sum();
+                let sc = dot * inv_sd;
+                let mn = m_i.max(sc);
+                let alpha = (m_i - mn).exp();
+                let p = (sc - mn).exp();
+                l_i = l_i * alpha + p;
+                m_i = mn;
+                for d in 0..head_dim {
+                    acc[d] = acc[d] * alpha + p * vh[d];
+                }
+            }
+            for d in 0..head_dim {
+                out_cpu[h * head_dim + d] = acc[d] / l_i;
+            }
+        }
+
+        rt.launch_flash_decode_gqa_f16(
+            &d_q,
+            &d_kc,
+            &d_vc,
+            Some(&d_sinks),
+            &d_out,
+            n_heads as u32,
+            n_kv_heads as u32,
+            head_dim as u32,
+            max_slots as u32,
+            0,
+            seq_len as u32,
+        )
+        .unwrap();
+        rt.sync_compute().unwrap();
+        let mut out_gpu = vec![0.0f32; q_dim];
+        rt.download_f32(&d_out, &mut out_gpu).unwrap();
+
+        let mut max_err = 0.0f32;
+        for i in 0..q_dim {
+            max_err = max_err.max((out_cpu[i] - out_gpu[i]).abs());
+        }
+        // Timing for 32 heads x 128 seq_len x 128 head_dim
+        let iters = 100;
+        let t0 = std::time::Instant::now();
+        for _ in 0..iters {
+            rt.launch_flash_decode_gqa_f16(
+                &d_q,
+                &d_kc,
+                &d_vc,
+                Some(&d_sinks),
+                &d_out,
+                n_heads as u32,
+                n_kv_heads as u32,
+                head_dim as u32,
+                max_slots as u32,
+                0,
+                seq_len as u32,
+            )
+            .unwrap();
+        }
+        rt.sync_compute().unwrap();
+        let us = t0.elapsed().as_secs_f64() * 1e6 / iters as f64;
+        eprintln!(
+            "GPU Flash-Decode GQA FP16 (32h x 4kvh x 128d x 128seq + sinks): max_err={max_err:.2e} | {us:.1} us"
+        );
+        assert!(max_err < 2e-3, "Flash-Decode GQA mismatch: max_err={max_err}");
     }
 }
