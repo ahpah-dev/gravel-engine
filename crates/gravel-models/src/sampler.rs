@@ -1,4 +1,3 @@
-use gravel_core::softmax_inplace;
 use rand::rngs::StdRng;
 use rand::{Rng, SeedableRng};
 use serde::{Deserialize, Serialize};
@@ -123,81 +122,152 @@ impl Sampler {
         if logits.is_empty() {
             return 0;
         }
-        let mut adjusted = logits.to_vec();
 
-        // Repetition penalty over recent 128 tokens
-        if params.repeat_penalty > 1.0 {
+        // Collect unique recent tokens + counts in the last 128 steps (tiny <= 128 entry table).
+        // Because `repeat_penalty > 1.0` strictly decreases logits (`v > 0 => v/p < v`,
+        // `v < 0 => v*p < v`), any raw logit `<= current_kth_min` can be skipped in O(1) without
+        // ever consulting the penalty table or allocating a 150K-element buffer!
+        let mut recent: Vec<(u32, u32)> = Vec::new();
+        if params.repeat_penalty > 1.0 && !history.is_empty() {
             let start = history.len().saturating_sub(128);
-            for &tok in &history[start..] {
-                if let Some(val) = adjusted.get_mut(tok as usize) {
-                    if *val > 0.0 {
-                        *val /= params.repeat_penalty;
+            let mut ids: Vec<u32> = history[start..].to_vec();
+            ids.sort_unstable();
+            let mut i = 0;
+            while i < ids.len() {
+                let id = ids[i];
+                let mut cnt = 1u32;
+                while i + (cnt as usize) < ids.len() && ids[i + (cnt as usize)] == id {
+                    cnt += 1;
+                }
+                recent.push((id, cnt));
+                i += cnt as usize;
+            }
+        }
+        let apply_penalty = |id: u32, mut v: f32| -> f32 {
+            if !recent.is_empty() {
+                if let Ok(pos) = recent.binary_search_by_key(&id, |&(tid, _)| tid) {
+                    let cnt = recent[pos].1;
+                    let factor = params.repeat_penalty.powi(cnt as i32);
+                    if v > 0.0 {
+                        v /= factor;
                     } else {
-                        *val *= params.repeat_penalty;
+                        v *= factor;
                     }
                 }
             }
+            v
+        };
+
+        // Fast zero-allocation single-pass greedy argmax
+        if params.temperature <= 1e-5 {
+            let mut best_id = 0u32;
+            let mut best_val = f32::NEG_INFINITY;
+            for (i, &raw) in logits.iter().enumerate() {
+                if raw <= best_val {
+                    continue;
+                }
+                let v = apply_penalty(i as u32, raw);
+                if v > best_val {
+                    best_val = v;
+                    best_id = i as u32;
+                }
+            }
+            return best_id;
         }
 
-        // Greedy decoding when temperature <= 0
-        if params.temperature <= 1e-5 {
-            return adjusted
+        // Fast zero-alloc Top-K selection BEFORE softmax (eliminates 600 KiB + 1.2 MiB VirtualAlloc
+        // AND cuts 150,144 exp() calls down to ~40 exp() calls!)
+        let mut candidates: Vec<(u32, f32)> = if params.top_k > 0 && params.top_k < logits.len() {
+            let k = params.top_k;
+            let mut top: Vec<(u32, f32)> = Vec::with_capacity(k + 1);
+            let mut min_val = f32::NEG_INFINITY;
+            let mut min_idx = 0usize;
+            for (i, &raw) in logits.iter().enumerate() {
+                if top.len() == k && raw <= min_val {
+                    continue;
+                }
+                let v = apply_penalty(i as u32, raw);
+                if top.len() < k {
+                    top.push((i as u32, v));
+                    if top.len() == k {
+                        min_idx = 0;
+                        min_val = top[0].1;
+                        for (j, &(_, val)) in top.iter().enumerate().skip(1) {
+                            if val < min_val {
+                                min_val = val;
+                                min_idx = j;
+                            }
+                        }
+                    }
+                } else if v > min_val {
+                    top[min_idx] = (i as u32, v);
+                    min_idx = 0;
+                    min_val = top[0].1;
+                    for (j, &(_, val)) in top.iter().enumerate().skip(1) {
+                        if val < min_val {
+                            min_val = val;
+                            min_idx = j;
+                        }
+                    }
+                }
+            }
+            top
+        } else {
+            logits
                 .iter()
                 .enumerate()
-                .max_by(|a, b| a.1.total_cmp(b.1))
-                .map(|(i, _)| i as u32)
-                .unwrap_or(0);
-        }
+                .map(|(i, &raw)| (i as u32, apply_penalty(i as u32, raw)))
+                .collect()
+        };
 
+        candidates.sort_by(|a, b| b.1.total_cmp(&a.1));
+
+        // Temperature scaling + softmax ONLY over surviving Top-K candidates!
         let inv_t = 1.0 / params.temperature;
-        for v in &mut adjusted {
-            *v *= inv_t;
+        let max_logit = candidates[0].1 * inv_t;
+        let mut sum_exp = 0.0f32;
+        for (_, v) in &mut candidates {
+            let p = ((*v * inv_t) - max_logit).exp();
+            *v = p;
+            sum_exp += p;
         }
-        softmax_inplace(&mut adjusted);
-
-        let mut indexed: Vec<(u32, f32)> = adjusted
-            .into_iter()
-            .enumerate()
-            .map(|(i, p)| (i as u32, p))
-            .collect();
-
-        // Fast O(N) partial selection for Top-K (avoids O(N log N) sort over 150K+ vocab!)
-        if params.top_k > 0 && params.top_k < indexed.len() {
-            indexed.select_nth_unstable_by(params.top_k - 1, |a, b| b.1.total_cmp(&a.1));
-            indexed.truncate(params.top_k);
+        if sum_exp > 0.0 {
+            let inv_sum = 1.0 / sum_exp;
+            for (_, p) in &mut candidates {
+                *p *= inv_sum;
+            }
         }
-        indexed.sort_by(|a, b| b.1.total_cmp(&a.1));
 
         // Min-P filter (excellent for MoE coding & reasoning stability)
-        if params.min_p > 0.0 && !indexed.is_empty() {
-            let threshold = indexed[0].1 * params.min_p;
-            let keep = indexed.iter().take_while(|(_, p)| *p >= threshold).count().max(1);
-            indexed.truncate(keep);
+        if params.min_p > 0.0 && !candidates.is_empty() {
+            let threshold = candidates[0].1 * params.min_p;
+            let keep = candidates.iter().take_while(|(_, p)| *p >= threshold).count().max(1);
+            candidates.truncate(keep);
         }
 
         // Top-P (nucleus) filter
         if params.top_p > 0.0 && params.top_p < 1.0 {
             let mut cum = 0.0f32;
             let mut keep = 0usize;
-            for (_, p) in &indexed {
+            for (_, p) in &candidates {
                 cum += *p;
                 keep += 1;
                 if cum >= params.top_p {
                     break;
                 }
             }
-            indexed.truncate(keep.max(1));
+            candidates.truncate(keep.max(1));
         }
 
-        let total: f32 = indexed.iter().map(|(_, p)| *p).sum();
+        let total: f32 = candidates.iter().map(|(_, p)| *p).sum();
         let mut draw = self.rng.gen::<f32>() * total;
-        for (id, p) in &indexed {
+        for (id, p) in &candidates {
             draw -= *p;
             if draw <= 0.0 {
                 return *id;
             }
         }
-        indexed[0].0
+        candidates[0].0
     }
 }
 

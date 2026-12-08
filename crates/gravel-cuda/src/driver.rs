@@ -34,6 +34,7 @@ const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR: c_int = 75;
 const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR: c_int = 76;
 
 const CU_STREAM_NON_BLOCKING: c_uint = 1;
+const CU_EVENT_DISABLE_TIMING: c_uint = 2;
 const CU_MEMHOSTALLOC_PORTABLE: c_uint = 1;
 
 fn cu_check(res: CuResult, op: &str) -> Result<()> {
@@ -79,6 +80,7 @@ pub struct CudaDriver {
     cu_stream_create: unsafe extern "C" fn(*mut CuStream, c_uint) -> CuResult,
     cu_stream_destroy: unsafe extern "C" fn(CuStream) -> CuResult,
     cu_stream_synchronize: unsafe extern "C" fn(CuStream) -> CuResult,
+    cu_stream_wait_event: unsafe extern "C" fn(CuStream, CuEvent, c_uint) -> CuResult,
     cu_event_create: unsafe extern "C" fn(*mut CuEvent, c_uint) -> CuResult,
     cu_event_destroy: unsafe extern "C" fn(CuEvent) -> CuResult,
     cu_event_record: unsafe extern "C" fn(CuEvent, CuStream) -> CuResult,
@@ -172,6 +174,7 @@ impl CudaDriver {
                 cu_stream_create: sym!(b"cuStreamCreate\0", unsafe extern "C" fn(*mut CuStream, c_uint) -> CuResult),
                 cu_stream_destroy: sym!(b"cuStreamDestroy_v2\0", unsafe extern "C" fn(CuStream) -> CuResult),
                 cu_stream_synchronize: sym!(b"cuStreamSynchronize\0", unsafe extern "C" fn(CuStream) -> CuResult),
+                cu_stream_wait_event: sym!(b"cuStreamWaitEvent\0", unsafe extern "C" fn(CuStream, CuEvent, c_uint) -> CuResult),
                 cu_event_create: sym!(b"cuEventCreate\0", unsafe extern "C" fn(*mut CuEvent, c_uint) -> CuResult),
                 cu_event_destroy: sym!(b"cuEventDestroy_v2\0", unsafe extern "C" fn(CuEvent) -> CuResult),
                 cu_event_record: sym!(b"cuEventRecord\0", unsafe extern "C" fn(CuEvent, CuStream) -> CuResult),
@@ -312,8 +315,12 @@ pub struct BlackwellRuntime {
     ctx_handle: Arc<CudaContextHandle>,
     module: CuModule,
     ggml_module: CuModule,
+    moe_module: CuModule,
     pub compute_stream: CuStream,
     pub dma_stream: CuStream,
+    ev_dma_done: CuEvent,
+    ev_compute_done: CuEvent,
+    ev_router_ready: CuEvent,
     pub profile: GpuProfile,
 
     fn_nvfp4_gemv: CuFunction,
@@ -350,6 +357,13 @@ pub struct BlackwellRuntime {
     fn_qk_norm_rope: CuFunction,
     fn_kv_push_f16: CuFunction,
     fn_flash_decode_gqa_f16: CuFunction,
+
+    // Gravel v4 Batched Multi-Expert MoE, Fused QKV, QK-RoPE-KV-Push & Add-RMSNorm kernels
+    fn_add_rmsnorm: CuFunction,
+    fn_qk_rope_kv_push_f16: CuFunction,
+    fn_moe_gate_up: [CuFunction; 11],
+    fn_moe_down_accum: [CuFunction; 11],
+    fn_qkv: [CuFunction; 11],
 
     // Resident L2-cached IQ lattice/sign lookup tables (~33 KiB total)
     d_iq1s_grid: DeviceBuffer,
@@ -401,6 +415,22 @@ impl BlackwellRuntime {
             "cuStreamCreate(dma)",
         )?;
 
+        let mut ev_dma_done: CuEvent = ptr::null_mut();
+        let mut ev_compute_done: CuEvent = ptr::null_mut();
+        let mut ev_router_ready: CuEvent = ptr::null_mut();
+        cu_check(
+            unsafe { (drv.cu_event_create)(&mut ev_dma_done, CU_EVENT_DISABLE_TIMING) },
+            "cuEventCreate(dma_done)",
+        )?;
+        cu_check(
+            unsafe { (drv.cu_event_create)(&mut ev_compute_done, CU_EVENT_DISABLE_TIMING) },
+            "cuEventCreate(compute_done)",
+        )?;
+        cu_check(
+            unsafe { (drv.cu_event_create)(&mut ev_router_ready, CU_EVENT_DISABLE_TIMING) },
+            "cuEventCreate(router_ready)",
+        )?;
+
         let load_ptx_module = |ptx_src: &str, label: &str| -> Result<CuModule> {
             let ptx_cstr = CString::new(ptx_src)
                 .map_err(|_| GravelError::Config(format!("{label} PTX contains NUL byte")))?;
@@ -435,6 +465,8 @@ impl BlackwellRuntime {
 
         let module = load_ptx_module(GRAVEL_KERNELS_PTX, "core")?;
         let ggml_module = load_ptx_module(GRAVEL_GGML_KERNELS_PTX, "ggml")?;
+        let moe_ptx = crate::ptx_moe::build_gravel_moe_ptx();
+        let moe_module = load_ptx_module(&moe_ptx, "moe")?;
 
         let get_fn = |m: CuModule, name: &str| -> Result<CuFunction> {
             let c = CString::new(name).unwrap();
@@ -477,6 +509,21 @@ impl BlackwellRuntime {
         let fn_qk_norm_rope = get_fn(ggml_module, "gravel_qk_norm_rope")?;
         let fn_kv_push_f16 = get_fn(ggml_module, "gravel_kv_push_f16")?;
         let fn_flash_decode_gqa_f16 = get_fn(ggml_module, "gravel_flash_decode_gqa_f16")?;
+
+        let fn_add_rmsnorm = get_fn(moe_module, "gravel_add_rmsnorm")?;
+        let fn_qk_rope_kv_push_f16 = get_fn(moe_module, "gravel_qk_rope_kv_push_f16")?;
+        const MOE_FMT_NAMES: [&str; 11] = [
+            "iq1_s", "iq2_xxs", "iq2_xs", "iq2_s", "iq3_xxs", "iq3_s", "iq4_xs",
+            "q2_k", "q4_k", "q5_k", "q6_k",
+        ];
+        let mut fn_moe_gate_up: [CuFunction; 11] = [ptr::null_mut(); 11];
+        let mut fn_moe_down_accum: [CuFunction; 11] = [ptr::null_mut(); 11];
+        let mut fn_qkv: [CuFunction; 11] = [ptr::null_mut(); 11];
+        for (i, name) in MOE_FMT_NAMES.iter().enumerate() {
+            fn_moe_gate_up[i] = get_fn(moe_module, &format!("gravel_moe_gate_up_{name}"))?;
+            fn_moe_down_accum[i] = get_fn(moe_module, &format!("gravel_moe_down_accum_{name}"))?;
+            fn_qkv[i] = get_fn(moe_module, &format!("gravel_qkv_{name}"))?;
+        }
 
         let ctx_id = NEXT_CTX_ID.fetch_add(1, Ordering::Relaxed);
         BOUND_CTX_ID.with(|c| c.set(ctx_id));
@@ -541,8 +588,12 @@ impl BlackwellRuntime {
             ctx_handle,
             module,
             ggml_module,
+            moe_module,
             compute_stream,
             dma_stream,
+            ev_dma_done,
+            ev_compute_done,
+            ev_router_ready,
             profile,
             fn_nvfp4_gemv,
             fn_nvfp4_gemv_scaled,
@@ -574,6 +625,11 @@ impl BlackwellRuntime {
             fn_qk_norm_rope,
             fn_kv_push_f16,
             fn_flash_decode_gqa_f16,
+            fn_add_rmsnorm,
+            fn_qk_rope_kv_push_f16,
+            fn_moe_gate_up,
+            fn_moe_down_accum,
+            fn_qkv,
             d_iq1s_grid,
             d_iq2xxs_grid,
             d_iq2xs_grid,
@@ -829,6 +885,88 @@ impl BlackwellRuntime {
     pub fn sync_all(&self) -> Result<()> {
         self.bind_current()?;
         cu_check(unsafe { (self.drv.cu_ctx_synchronize)() }, "cuCtxSynchronize")
+    }
+
+    /// Zero-copy async H2D from a page-locked raw pointer (e.g. inside `PinnedRamPool`)
+    /// onto either `dma_stream` (for concurrent PCIe DMA + GPU compute overlap) or `compute_stream`.
+    ///
+    /// # Safety
+    /// `src_pinned` must point to at least `bytes` valid bytes inside a CUDA-pinned allocation
+    /// that remains unmodified until the target stream finishes the transfer.
+    pub unsafe fn upload_pinned_ptr_async(
+        &self,
+        dst: &DeviceBuffer,
+        src_pinned: *const u8,
+        bytes: usize,
+        on_dma_stream: bool,
+    ) -> Result<()> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        self.bind_current()?;
+        let stream = if on_dma_stream {
+            self.dma_stream
+        } else {
+            self.compute_stream
+        };
+        cu_check(
+            (self.drv.cu_memcpy_h_to_d_async)(
+                dst.ptr,
+                src_pinned as *const c_void,
+                bytes,
+                stream,
+            ),
+            "cuMemcpyHtoDAsync(pinned_ptr)",
+        )
+    }
+
+    /// GPU-side hardware dependency: make `compute_stream` wait for all prior work on `dma_stream`
+    /// with ZERO CPU synchronization or WDDM fence stall!
+    pub fn sync_dma_into_compute(&self) -> Result<()> {
+        self.bind_current()?;
+        cu_check(
+            unsafe { (self.drv.cu_event_record)(self.ev_dma_done, self.dma_stream) },
+            "cuEventRecord(dma_done)",
+        )?;
+        cu_check(
+            unsafe { (self.drv.cu_stream_wait_event)(self.compute_stream, self.ev_dma_done, 0) },
+            "cuStreamWaitEvent(compute<-dma)",
+        )
+    }
+
+    /// GPU-side hardware dependency: make `dma_stream` wait for all prior work on `compute_stream`
+    /// with ZERO CPU synchronization or WDDM fence stall!
+    pub fn sync_compute_into_dma(&self) -> Result<()> {
+        self.bind_current()?;
+        cu_check(
+            unsafe { (self.drv.cu_event_record)(self.ev_compute_done, self.compute_stream) },
+            "cuEventRecord(compute_done)",
+        )?;
+        cu_check(
+            unsafe { (self.drv.cu_stream_wait_event)(self.dma_stream, self.ev_compute_done, 0) },
+            "cuStreamWaitEvent(dma<-compute)",
+        )
+    }
+
+    /// Record an early-wakeup event on `compute_stream` right after `d_router` D2H DMA is queued
+    /// (BEFORE queuing Shared Expert!), so CPU wakes up as soon as `router_logits` arrive while
+    /// the GPU executes Shared Expert concurrently!
+    pub fn record_router_ready(&self) -> Result<()> {
+        self.bind_current()?;
+        cu_check(
+            unsafe { (self.drv.cu_event_record)(self.ev_router_ready, self.compute_stream) },
+            "cuEventRecord(router_ready)",
+        )
+    }
+
+    /// Wait for `ev_router_ready` (wakes CPU as soon as router logits D2H finishes, WITHOUT
+    /// waiting for subsequent Shared Expert kernels already queued on `compute_stream`!).
+    pub fn sync_router_ready(&self) -> Result<()> {
+        self.bind_current()?;
+        cu_check(
+            unsafe { (self.drv.cu_event_synchronize)(self.ev_router_ready) },
+            "cuEventSynchronize(router_ready)",
+        )
     }
 
     /// Launch Blackwell NVFP4 GEMV on `compute_stream` (4 warps/block = 128 threads).
@@ -1461,6 +1599,450 @@ impl BlackwellRuntime {
         )
     }
 
+    /// Returns true if Gravel has a native batched multi-expert GPU kernel (`gate_up` & `down_accum`)
+    /// for `(dtype, cols)`.
+    #[inline]
+    pub fn supports_batched_moe_dtype(dtype: DType, cols: usize) -> bool {
+        Self::moe_dtype_index(dtype).is_some() && cols >= 256 && cols % 256 == 0
+    }
+
+    #[inline]
+    fn moe_dtype_index(dtype: DType) -> Option<usize> {
+        match dtype {
+            DType::IQ1S => Some(0),
+            DType::IQ2XXS => Some(1),
+            DType::IQ2XS => Some(2),
+            DType::IQ2S => Some(3),
+            DType::IQ3XXS => Some(4),
+            DType::IQ3S => Some(5),
+            DType::IQ4XS => Some(6),
+            DType::Q2_K => Some(7),
+            DType::Q4_K => Some(8),
+            DType::Q5_K => Some(9),
+            DType::Q6_K => Some(10),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    fn moe_dtype_tables(&self, dtype: DType) -> (u8, u64, u64) {
+        match dtype {
+            DType::IQ1S => (1, self.d_iq1s_grid.ptr, 0),
+            DType::IQ2XXS => (2, self.d_iq2xxs_grid.ptr, self.d_ksigns_iq2xs.ptr),
+            DType::IQ2XS => (2, self.d_iq2xs_grid.ptr, self.d_ksigns_iq2xs.ptr),
+            DType::IQ2S => (1, self.d_iq2s_grid.ptr, 0),
+            DType::IQ3XXS => (2, self.d_iq3xxs_grid.ptr, self.d_ksigns_iq2xs.ptr),
+            DType::IQ3S => (1, self.d_iq3s_grid.ptr, 0),
+            DType::IQ4XS => (1, self.d_kvalues_iq4nl_f32.ptr, 0),
+            _ => (0, 0, 0),
+        }
+    }
+
+    /// Launch fused Q+K+V GEMV in ONE single kernel launch sharing `x` in L1/L2 cache!
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_qkv_batched(
+        &self,
+        dtype: DType,
+        wq: &DeviceBuffer,
+        wk: &DeviceBuffer,
+        wv: &DeviceBuffer,
+        x: &DeviceBuffer,
+        yq: &DeviceBuffer,
+        yk: &DeviceBuffer,
+        yv: &DeviceBuffer,
+        q_rows: u32,
+        kv_rows: u32,
+        cols: u32,
+    ) -> Result<()> {
+        let total_rows = q_rows + 2 * kv_rows;
+        if total_rows == 0 {
+            return Ok(());
+        }
+        let idx = Self::moe_dtype_index(dtype).ok_or_else(|| {
+            GravelError::UnsupportedQuant(format!("no fused QKV kernel for {:?}", dtype))
+        })?;
+        if cols < 256 || cols % 256 != 0 {
+            return Err(GravelError::UnsupportedQuant(format!(
+                "fused QKV kernel for {:?} requires cols % 256 == 0, got cols={cols}",
+                dtype
+            )));
+        }
+        self.bind_current()?;
+        let mut wq_p = wq.ptr;
+        let mut wk_p = wk.ptr;
+        let mut wv_p = wv.ptr;
+        let mut x_p = x.ptr;
+        let mut yq_p = yq.ptr;
+        let mut yk_p = yk.ptr;
+        let mut yv_p = yv.ptr;
+        let mut qr = q_rows;
+        let mut kvr = kv_rows;
+        let mut c = cols;
+        let (_nt, mut t1, mut t2) = self.moe_dtype_tables(dtype);
+        let mut params: [*mut c_void; 12] = [
+            &mut wq_p as *mut _ as *mut c_void,
+            &mut wk_p as *mut _ as *mut c_void,
+            &mut wv_p as *mut _ as *mut c_void,
+            &mut x_p as *mut _ as *mut c_void,
+            &mut yq_p as *mut _ as *mut c_void,
+            &mut yk_p as *mut _ as *mut c_void,
+            &mut yv_p as *mut _ as *mut c_void,
+            &mut qr as *mut _ as *mut c_void,
+            &mut kvr as *mut _ as *mut c_void,
+            &mut c as *mut _ as *mut c_void,
+            &mut t1 as *mut _ as *mut c_void,
+            &mut t2 as *mut _ as *mut c_void,
+        ];
+        let blocks = total_rows.div_ceil(4);
+        cu_check(
+            unsafe {
+                (self.drv.cu_launch_kernel)(
+                    self.fn_qkv[idx],
+                    blocks, 1, 1,
+                    128, 1, 1,
+                    0,
+                    self.compute_stream,
+                    params.as_mut_ptr(),
+                    ptr::null_mut(),
+                )
+            },
+            "launch_qkv_batched",
+        )
+    }
+
+    /// Launch fused QK-Norm + RoPE (for BOTH Q and K) + FP16 KV-Cache Push in ONE launch!
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_qk_rope_kv_push_f16(
+        &self,
+        q: &DeviceBuffer,
+        k: &DeviceBuffer,
+        v: &DeviceBuffer,
+        q_norm: Option<&DeviceBuffer>,
+        k_norm: Option<&DeviceBuffer>,
+        k_cache: &DeviceBuffer,
+        v_cache: &DeviceBuffer,
+        n_heads: u32,
+        n_kv_heads: u32,
+        head_dim: u32,
+        rotary_dim: u32,
+        pos: u32,
+        slot: u32,
+        eps: f32,
+        norm_offset: f32,
+        rope_theta: f32,
+        apply_rope: bool,
+        is_neox: bool,
+    ) -> Result<()> {
+        let total_heads = n_heads + n_kv_heads;
+        if total_heads == 0 {
+            return Ok(());
+        }
+        self.bind_current()?;
+        let mut qp = q.ptr;
+        let mut kp = k.ptr;
+        let mut vp = v.ptr;
+        let mut qnp = q_norm.map(|b| b.ptr).unwrap_or(0);
+        let mut knp = k_norm.map(|b| b.ptr).unwrap_or(0);
+        let mut kcp = k_cache.ptr;
+        let mut vcp = v_cache.ptr;
+        let mut nh = n_heads;
+        let mut nkv = n_kv_heads;
+        let mut hd = head_dim;
+        let mut rd = rotary_dim;
+        let mut p = pos;
+        let mut sl = slot;
+        let mut e = eps;
+        let mut no = norm_offset;
+        let mut th = rope_theta;
+        let mut fl: u32 = (apply_rope as u32) | ((is_neox as u32) << 1);
+        let mut params: [*mut c_void; 17] = [
+            &mut qp as *mut _ as *mut c_void,
+            &mut kp as *mut _ as *mut c_void,
+            &mut vp as *mut _ as *mut c_void,
+            &mut qnp as *mut _ as *mut c_void,
+            &mut knp as *mut _ as *mut c_void,
+            &mut kcp as *mut _ as *mut c_void,
+            &mut vcp as *mut _ as *mut c_void,
+            &mut nh as *mut _ as *mut c_void,
+            &mut nkv as *mut _ as *mut c_void,
+            &mut hd as *mut _ as *mut c_void,
+            &mut rd as *mut _ as *mut c_void,
+            &mut p as *mut _ as *mut c_void,
+            &mut sl as *mut _ as *mut c_void,
+            &mut e as *mut _ as *mut c_void,
+            &mut no as *mut _ as *mut c_void,
+            &mut th as *mut _ as *mut c_void,
+            &mut fl as *mut _ as *mut c_void,
+        ];
+        cu_check(
+            unsafe {
+                (self.drv.cu_launch_kernel)(
+                    self.fn_qk_rope_kv_push_f16,
+                    total_heads, 1, 1,
+                    32, 1, 1,
+                    0,
+                    self.compute_stream,
+                    params.as_mut_ptr(),
+                    ptr::null_mut(),
+                )
+            },
+            "launch_qk_rope_kv_push_f16",
+        )
+    }
+
+    /// Launch 4-warp (128-thread) fused Residual-Add + RMSNorm on `compute_stream`:
+    /// `if let Some(r) = res { hidden += r; }`
+    /// `out = rmsnorm(hidden, w, eps, offset)`
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_add_rmsnorm(
+        &self,
+        hidden: &DeviceBuffer,
+        res: Option<&DeviceBuffer>,
+        w: &DeviceBuffer,
+        out: &DeviceBuffer,
+        n: u32,
+        eps: f32,
+        offset: f32,
+    ) -> Result<()> {
+        if n == 0 {
+            return Ok(());
+        }
+        self.bind_current()?;
+        let mut h_ptr = hidden.ptr;
+        let mut r_ptr = res.map(|b| b.ptr).unwrap_or(0);
+        let mut w_ptr = w.ptr;
+        let mut o_ptr = out.ptr;
+        let mut n_val = n;
+        let mut eps_val = eps;
+        let mut off_val = offset;
+        let mut params: [*mut c_void; 7] = [
+            &mut h_ptr as *mut _ as *mut c_void,
+            &mut r_ptr as *mut _ as *mut c_void,
+            &mut w_ptr as *mut _ as *mut c_void,
+            &mut o_ptr as *mut _ as *mut c_void,
+            &mut n_val as *mut _ as *mut c_void,
+            &mut eps_val as *mut _ as *mut c_void,
+            &mut off_val as *mut _ as *mut c_void,
+        ];
+        cu_check(
+            unsafe {
+                (self.drv.cu_launch_kernel)(
+                    self.fn_add_rmsnorm,
+                    1, 1, 1,
+                    128, 1, 1,
+                    0,
+                    self.compute_stream,
+                    params.as_mut_ptr(),
+                    ptr::null_mut(),
+                )
+            },
+            "launch_add_rmsnorm",
+        )
+    }
+
+    /// Launch batched multi-expert Gate+Up GEMV for `1 <= k <= 8` experts in ONE kernel launch!
+    /// Writes `g_out[e * rows .. (e+1) * rows]` and `u_out[e * rows .. (e+1) * rows]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_moe_gate_up_batched(
+        &self,
+        dtype: DType,
+        gate_ptrs: &[u64],
+        up_ptrs: &[u64],
+        x: &DeviceBuffer,
+        g_out: &DeviceBuffer,
+        u_out: &DeviceBuffer,
+        rows: u32,
+        cols: u32,
+        scale: f32,
+    ) -> Result<()> {
+        let k = gate_ptrs.len();
+        if k == 0 || rows == 0 {
+            return Ok(());
+        }
+        if k > 8 || up_ptrs.len() != k {
+            return Err(GravelError::Config(format!(
+                "launch_moe_gate_up_batched expects 1..=8 matched gate/up pointers, got {}/{}",
+                k,
+                up_ptrs.len()
+            )));
+        }
+        let idx = Self::moe_dtype_index(dtype).ok_or_else(|| {
+            GravelError::UnsupportedQuant(format!("no batched MoE kernel for {:?}", dtype))
+        })?;
+        if cols < 256 || cols % 256 != 0 {
+            return Err(GravelError::UnsupportedQuant(format!(
+                "batched MoE kernel for {:?} requires cols % 256 == 0, got cols={cols}",
+                dtype
+            )));
+        }
+        self.bind_current()?;
+        let mut gp = [0u64; 8];
+        let mut up = [0u64; 8];
+        for i in 0..k {
+            gp[i] = gate_ptrs[i];
+            up[i] = up_ptrs[i];
+        }
+        let mut x_ptr = x.ptr;
+        let mut go_ptr = g_out.ptr;
+        let mut uo_ptr = u_out.ptr;
+        let mut r = rows;
+        let mut c = cols;
+        let mut sc = scale;
+        let (_n_t, mut t1, mut t2) = self.moe_dtype_tables(dtype);
+
+        let mut params: [*mut c_void; 24] = [
+            &mut gp[0] as *mut _ as *mut c_void,
+            &mut gp[1] as *mut _ as *mut c_void,
+            &mut gp[2] as *mut _ as *mut c_void,
+            &mut gp[3] as *mut _ as *mut c_void,
+            &mut gp[4] as *mut _ as *mut c_void,
+            &mut gp[5] as *mut _ as *mut c_void,
+            &mut gp[6] as *mut _ as *mut c_void,
+            &mut gp[7] as *mut _ as *mut c_void,
+            &mut up[0] as *mut _ as *mut c_void,
+            &mut up[1] as *mut _ as *mut c_void,
+            &mut up[2] as *mut _ as *mut c_void,
+            &mut up[3] as *mut _ as *mut c_void,
+            &mut up[4] as *mut _ as *mut c_void,
+            &mut up[5] as *mut _ as *mut c_void,
+            &mut up[6] as *mut _ as *mut c_void,
+            &mut up[7] as *mut _ as *mut c_void,
+            &mut x_ptr as *mut _ as *mut c_void,
+            &mut go_ptr as *mut _ as *mut c_void,
+            &mut uo_ptr as *mut _ as *mut c_void,
+            &mut r as *mut _ as *mut c_void,
+            &mut c as *mut _ as *mut c_void,
+            &mut sc as *mut _ as *mut c_void,
+            &mut t1 as *mut _ as *mut c_void,
+            &mut t2 as *mut _ as *mut c_void,
+        ];
+        let blocks_x = rows.div_ceil(4);
+        cu_check(
+            unsafe {
+                (self.drv.cu_launch_kernel)(
+                    self.fn_moe_gate_up[idx],
+                    blocks_x,
+                    k as u32,
+                    2,
+                    128,
+                    1,
+                    1,
+                    0,
+                    self.compute_stream,
+                    params.as_mut_ptr(),
+                    ptr::null_mut(),
+                )
+            },
+            "launch_moe_gate_up_batched",
+        )
+    }
+
+    /// Launch batched multi-expert Down GEMV + router weighting + optional `accum` load +
+    /// optional direct residual add into `hidden` in ONE kernel launch (`1 <= k <= 8`).
+    ///
+    /// Modes:
+    /// - `hidden = None, accum = Some(a)`: `a[row] += sum_e rw[e] * dot(D_e[row], x_batch[e])`
+    /// - `hidden = Some(h), accum = Some(a)`: `h[row] += a[row] + sum_e rw[e] * dot(D_e[row], x_batch[e])`
+    /// - `hidden = Some(h), accum = None`: `h[row] += sum_e rw[e] * dot(D_e[row], x_batch[e])`
+    #[allow(clippy::too_many_arguments)]
+    pub fn launch_moe_down_accum_batched(
+        &self,
+        dtype: DType,
+        down_ptrs: &[u64],
+        router_weights: &[f32],
+        x_batch: &DeviceBuffer,
+        accum: Option<&DeviceBuffer>,
+        hidden: Option<&DeviceBuffer>,
+        rows: u32,
+        cols: u32,
+    ) -> Result<()> {
+        let k = down_ptrs.len();
+        if k == 0 || rows == 0 {
+            return Ok(());
+        }
+        if k > 8 || router_weights.len() != k {
+            return Err(GravelError::Config(format!(
+                "launch_moe_down_accum_batched expects 1..=8 matched down/rw entries, got {}/{}",
+                k,
+                router_weights.len()
+            )));
+        }
+        if accum.is_none() && hidden.is_none() {
+            return Err(GravelError::Config(
+                "launch_moe_down_accum_batched requires accum or hidden".into(),
+            ));
+        }
+        let idx = Self::moe_dtype_index(dtype).ok_or_else(|| {
+            GravelError::UnsupportedQuant(format!("no batched MoE kernel for {:?}", dtype))
+        })?;
+        if cols < 256 || cols % 256 != 0 {
+            return Err(GravelError::UnsupportedQuant(format!(
+                "batched MoE kernel for {:?} requires cols % 256 == 0, got cols={cols}",
+                dtype
+            )));
+        }
+        self.bind_current()?;
+        let mut dp = [0u64; 8];
+        let mut rw = [0.0f32; 8];
+        for i in 0..k {
+            dp[i] = down_ptrs[i];
+            rw[i] = router_weights[i];
+        }
+        let mut xb_ptr = x_batch.ptr;
+        let mut acc_ptr = accum.map(|b| b.ptr).unwrap_or(0);
+        let mut hid_ptr = hidden.map(|b| b.ptr).unwrap_or(0);
+        let mut r = rows;
+        let mut c = cols;
+        let mut k_val = k as u32;
+        let (_n_t, mut t1, mut t2) = self.moe_dtype_tables(dtype);
+
+        let mut params: [*mut c_void; 24] = [
+            &mut dp[0] as *mut _ as *mut c_void,
+            &mut dp[1] as *mut _ as *mut c_void,
+            &mut dp[2] as *mut _ as *mut c_void,
+            &mut dp[3] as *mut _ as *mut c_void,
+            &mut dp[4] as *mut _ as *mut c_void,
+            &mut dp[5] as *mut _ as *mut c_void,
+            &mut dp[6] as *mut _ as *mut c_void,
+            &mut dp[7] as *mut _ as *mut c_void,
+            &mut rw[0] as *mut _ as *mut c_void,
+            &mut rw[1] as *mut _ as *mut c_void,
+            &mut rw[2] as *mut _ as *mut c_void,
+            &mut rw[3] as *mut _ as *mut c_void,
+            &mut rw[4] as *mut _ as *mut c_void,
+            &mut rw[5] as *mut _ as *mut c_void,
+            &mut rw[6] as *mut _ as *mut c_void,
+            &mut rw[7] as *mut _ as *mut c_void,
+            &mut xb_ptr as *mut _ as *mut c_void,
+            &mut acc_ptr as *mut _ as *mut c_void,
+            &mut hid_ptr as *mut _ as *mut c_void,
+            &mut r as *mut _ as *mut c_void,
+            &mut c as *mut _ as *mut c_void,
+            &mut k_val as *mut _ as *mut c_void,
+            &mut t1 as *mut _ as *mut c_void,
+            &mut t2 as *mut _ as *mut c_void,
+        ];
+        let blocks_x = rows.div_ceil(4);
+        cu_check(
+            unsafe {
+                (self.drv.cu_launch_kernel)(
+                    self.fn_moe_down_accum[idx],
+                    blocks_x,
+                    1,
+                    1,
+                    128,
+                    1,
+                    1,
+                    0,
+                    self.compute_stream,
+                    params.as_mut_ptr(),
+                    ptr::null_mut(),
+                )
+            },
+            "launch_moe_down_accum_batched",
+        )
+    }
+
     /// Returns true if Gravel has a native zero-transcode Blackwell PTX GPU kernel
     /// for `(dtype, cols)` (meaning raw GGUF bytes can be DMA'd directly to VRAM!).
     #[inline]
@@ -1869,10 +2451,14 @@ impl Drop for BlackwellRuntime {
     fn drop(&mut self) {
         unsafe {
             let _ = self.ctx_handle.bind();
+            let _ = (self.drv.cu_event_destroy)(self.ev_dma_done);
+            let _ = (self.drv.cu_event_destroy)(self.ev_compute_done);
+            let _ = (self.drv.cu_event_destroy)(self.ev_router_ready);
             let _ = (self.drv.cu_stream_destroy)(self.compute_stream);
             let _ = (self.drv.cu_stream_destroy)(self.dma_stream);
             let _ = (self.drv.cu_module_unload)(self.module);
             let _ = (self.drv.cu_module_unload)(self.ggml_module);
+            let _ = (self.drv.cu_module_unload)(self.moe_module);
         }
     }
 }
@@ -2912,5 +3498,445 @@ mod tests {
             "GPU Flash-Decode GQA FP16 (32h x 4kvh x 128d x 128seq + sinks): max_err={max_err:.2e} | {us:.1} us"
         );
         assert!(max_err < 2e-3, "Flash-Decode GQA mismatch: max_err={max_err}");
+    }
+
+    #[test]
+    fn test_batched_moe_and_add_rmsnorm_against_cpu_oracle() {
+        if CudaDriver::load().is_err() {
+            eprintln!("Skipping v4 batched MoE oracle test: no NVIDIA driver available");
+            return;
+        }
+        let rt = BlackwellRuntime::new(0)
+            .expect("BlackwellRuntime::new(0) should JIT core + ggml + moe PTX");
+        eprintln!(
+            "=== Gravel v4 Batched MoE (22 kernels) + Add-RMSNorm Oracle on {} ({}) ===",
+            rt.profile.name,
+            rt.profile.sm_arch()
+        );
+
+        // 1. Test 4-warp Fused Add-RMSNorm (both with res=Some and res=None, offset=0.0 and 1.0)
+        let n = 2048usize;
+        for (has_res, offset) in [(true, 0.0f32), (true, 1.0f32), (false, 0.0f32)] {
+            let mut h_cpu: Vec<f32> = (0..n).map(|i| (((i * 11 + 3) % 29) as f32 - 14.0) * 0.13).collect();
+            let res: Vec<f32> = (0..n).map(|i| (((i * 7 + 5) % 23) as f32 - 11.0) * 0.07).collect();
+            let w: Vec<f32> = (0..n).map(|i| 0.7 + (i as f32) * 0.0002).collect();
+
+            let d_h = rt.alloc_device(n * 4).unwrap();
+            let d_r = rt.alloc_device(n * 4).unwrap();
+            let d_w = rt.alloc_device(n * 4).unwrap();
+            let d_o = rt.alloc_device(n * 4).unwrap();
+            rt.upload_f32(&d_h, &h_cpu).unwrap();
+            rt.upload_f32(&d_r, &res).unwrap();
+            rt.upload_f32(&d_w, &w).unwrap();
+
+            if has_res {
+                for i in 0..n {
+                    h_cpu[i] += res[i];
+                }
+            }
+            let mut o_cpu = vec![0.0f32; n];
+            rmsnorm(&h_cpu, &w, 1e-6, offset, &mut o_cpu);
+
+            rt.launch_add_rmsnorm(
+                &d_h,
+                if has_res { Some(&d_r) } else { None },
+                &d_w,
+                &d_o,
+                n as u32,
+                1e-6,
+                offset,
+            )
+            .unwrap();
+            rt.sync_compute().unwrap();
+
+            let mut h_gpu = vec![0.0f32; n];
+            let mut o_gpu = vec![0.0f32; n];
+            rt.download_f32(&d_h, &mut h_gpu).unwrap();
+            rt.download_f32(&d_o, &mut o_gpu).unwrap();
+
+            let mut max_h = 0.0f32;
+            let mut max_o = 0.0f32;
+            for i in 0..n {
+                max_h = max_h.max((h_cpu[i] - h_gpu[i]).abs());
+                max_o = max_o.max((o_cpu[i] - o_gpu[i]).abs());
+            }
+            assert!(max_h < 1e-5, "add_rmsnorm hidden mismatch: {max_h}");
+            assert!(max_o < 1e-4, "add_rmsnorm out mismatch (has_res={has_res}, off={offset}): {max_o}");
+        }
+        eprintln!("  [PASS] gravel_add_rmsnorm (4-warp fused residual-add + RMSNorm)");
+
+        // 1b. Test Fused QK-Norm + RoPE (Q & K) + FP16 KV-Push (1 launch vs 3 launches!)
+        {
+            let nh = 32usize;
+            let nkvh = 4usize;
+            let hd = 128usize;
+            let qd = nh * hd;
+            let kvd = nkvh * hd;
+            let q0: Vec<f32> = (0..qd).map(|i| (((i * 13 + 7) % 31) as f32 - 15.0) * 0.09).collect();
+            let k0: Vec<f32> = (0..kvd).map(|i| (((i * 17 + 3) % 29) as f32 - 14.0) * 0.08).collect();
+            let v0: Vec<f32> = (0..kvd).map(|i| (((i * 19 + 5) % 23) as f32 - 11.0) * 0.07).collect();
+            let qnw: Vec<f32> = (0..hd).map(|i| 0.8 + i as f32 * 0.003).collect();
+            let knw: Vec<f32> = (0..hd).map(|i| 0.9 + i as f32 * 0.002).collect();
+
+            let d_q_ref = rt.alloc_device(qd * 4).unwrap();
+            let d_k_ref = rt.alloc_device(kvd * 4).unwrap();
+            let d_v = rt.alloc_device(kvd * 4).unwrap();
+            let d_qn = rt.alloc_device(hd * 4).unwrap();
+            let d_kn = rt.alloc_device(hd * 4).unwrap();
+            let d_kc_ref = rt.alloc_device(16 * kvd * 2).unwrap();
+            let d_vc_ref = rt.alloc_device(16 * kvd * 2).unwrap();
+            rt.upload_f32(&d_q_ref, &q0).unwrap();
+            rt.upload_f32(&d_k_ref, &k0).unwrap();
+            rt.upload_f32(&d_v, &v0).unwrap();
+            rt.upload_f32(&d_qn, &qnw).unwrap();
+            rt.upload_f32(&d_kn, &knw).unwrap();
+            rt.launch_qk_norm_rope(&d_q_ref, Some(&d_qn), nh as u32, hd as u32, hd as u32, 41, 1e-6, 0.0, 10000.0, true, true).unwrap();
+            rt.launch_qk_norm_rope(&d_k_ref, Some(&d_kn), nkvh as u32, hd as u32, hd as u32, 41, 1e-6, 0.0, 10000.0, true, true).unwrap();
+            rt.launch_kv_push_f16(&d_k_ref, &d_v, &d_kc_ref, &d_vc_ref, kvd as u32, 7).unwrap();
+
+            let d_q_fus = rt.alloc_device(qd * 4).unwrap();
+            let d_k_fus = rt.alloc_device(kvd * 4).unwrap();
+            let d_kc_fus = rt.alloc_device(16 * kvd * 2).unwrap();
+            let d_vc_fus = rt.alloc_device(16 * kvd * 2).unwrap();
+            rt.upload_f32(&d_q_fus, &q0).unwrap();
+            rt.upload_f32(&d_k_fus, &k0).unwrap();
+            rt.launch_qk_rope_kv_push_f16(
+                &d_q_fus, &d_k_fus, &d_v, Some(&d_qn), Some(&d_kn), &d_kc_fus, &d_vc_fus,
+                nh as u32, nkvh as u32, hd as u32, hd as u32, 41, 7, 1e-6, 0.0, 10000.0, true, true,
+            ).unwrap();
+            rt.sync_compute().unwrap();
+
+            let mut qr = vec![0.0f32; qd]; let mut qf = vec![0.0f32; qd];
+            let mut kcr = vec![0u8; 16 * kvd * 2]; let mut kcf = vec![0u8; 16 * kvd * 2];
+            let mut vcr = vec![0u8; 16 * kvd * 2]; let mut vcf = vec![0u8; 16 * kvd * 2];
+            rt.download_f32(&d_q_ref, &mut qr).unwrap();
+            rt.download_f32(&d_q_fus, &mut qf).unwrap();
+            rt.download(&d_kc_ref, &mut kcr).unwrap();
+            rt.download(&d_kc_fus, &mut kcf).unwrap();
+            rt.download(&d_vc_ref, &mut vcr).unwrap();
+            rt.download(&d_vc_fus, &mut vcf).unwrap();
+            for i in 0..qd {
+                assert!((qr[i] - qf[i]).abs() < 1e-5, "fused qk_rope_kv_push Q mismatch at {i}");
+            }
+            let slot_off = 7 * kvd * 2;
+            assert_eq!(&kcr[slot_off..slot_off + kvd * 2], &kcf[slot_off..slot_off + kvd * 2], "fused K-cache FP16 mismatch");
+            assert_eq!(&vcr[slot_off..slot_off + kvd * 2], &vcf[slot_off..slot_off + kvd * 2], "fused V-cache FP16 mismatch");
+            eprintln!("  [PASS] gravel_qk_rope_kv_push_f16 (bit-exact FP16 KV + QK-norm + RoPE)");
+        }
+
+        // 2. Test ALL 11 GGML formats in batched K=6 Gate+Up + SwiGLU + Down+Accum+ResidualAdd
+        let all_dtypes = [
+            DType::IQ1S,
+            DType::IQ2XXS,
+            DType::IQ2XS,
+            DType::IQ2S,
+            DType::IQ3XXS,
+            DType::IQ3S,
+            DType::IQ4XS,
+            DType::Q2_K,
+            DType::Q4_K,
+            DType::Q5_K,
+            DType::Q6_K,
+        ];
+
+        let make_blocks = |dtype: DType, rows: usize, cols: usize, seed_init: u64| -> Vec<u8> {
+            let nb = cols / 256;
+            let bsize = dtype.block_bytes();
+            let mut buf = vec![0u8; rows * nb * bsize];
+            let mut s = seed_init;
+            let mut next_u8 = || -> u8 {
+                s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                (s >> 33) as u8
+            };
+            let write_f16 = |blk: &mut [u8], off: usize, v: u8| {
+                let sign: u16 = if (v & 0x80) != 0 { 0x8000 } else { 0 };
+                let exp: u16 = (8 + ((v as u16 >> 4) & 3)) << 10;
+                let mant: u16 = ((v as u16) & 0x0f) << 6;
+                let bits = sign | exp | mant;
+                blk[off] = (bits & 0xff) as u8;
+                blk[off + 1] = (bits >> 8) as u8;
+            };
+            for r in 0..rows {
+                for b in 0..nb {
+                    let off = (r * nb + b) * bsize;
+                    let blk = &mut buf[off..off + bsize];
+                    for byte in blk.iter_mut() {
+                        *byte = next_u8();
+                    }
+                    let sv0 = next_u8();
+                    let sv1 = next_u8();
+                    match dtype {
+                        DType::IQ1S
+                        | DType::IQ2XXS
+                        | DType::IQ2XS
+                        | DType::IQ2S
+                        | DType::IQ3XXS
+                        | DType::IQ3S
+                        | DType::IQ4XS => write_f16(blk, 0, sv0),
+                        DType::Q2_K => {
+                            write_f16(blk, 80, sv0);
+                            write_f16(blk, 82, sv1);
+                        }
+                        DType::Q4_K | DType::Q5_K => {
+                            write_f16(blk, 0, sv0);
+                            write_f16(blk, 2, sv1);
+                        }
+                        DType::Q6_K => write_f16(blk, 208, sv0),
+                        _ => unreachable!(),
+                    }
+                }
+            }
+            buf
+        };
+
+        let k_experts = 6usize;
+        let hidden = 2048usize;
+        let inter = 512usize;
+        let rws: [f32; 6] = [0.28, 0.22, 0.17, 0.14, 0.11, 0.08];
+        let x: Vec<f32> = (0..hidden)
+            .map(|i| (((i * 7 + 3) % 29) as f32 - 14.0) * 0.008)
+            .collect();
+        let accum_init: Vec<f32> = (0..hidden).map(|i| ((i % 19) as f32 - 9.0) * 0.03).collect();
+        let hidden_init: Vec<f32> = (0..hidden).map(|i| ((i % 23) as f32 - 11.0) * 0.05).collect();
+
+        let d_x = rt.alloc_device(hidden * 4).unwrap();
+        let d_g_batch = rt.alloc_device(k_experts * inter * 4).unwrap();
+        let d_u_batch = rt.alloc_device(k_experts * inter * 4).unwrap();
+        let d_act_batch = rt.alloc_device(k_experts * inter * 4).unwrap();
+        let d_accum = rt.alloc_device(hidden * 4).unwrap();
+        let d_hidden = rt.alloc_device(hidden * 4).unwrap();
+        let d_tmp_g = rt.alloc_device(inter * 4).unwrap();
+        let d_tmp_u = rt.alloc_device(inter * 4).unwrap();
+        let d_tmp_act = rt.alloc_device(inter * 4).unwrap();
+        let d_tmp_out = rt.alloc_device(hidden * 4).unwrap();
+        rt.upload_f32(&d_x, &x).unwrap();
+
+        for (d_idx, &dtype) in all_dtypes.iter().enumerate() {
+            assert!(BlackwellRuntime::supports_batched_moe_dtype(dtype, hidden));
+            assert!(BlackwellRuntime::supports_batched_moe_dtype(dtype, inter));
+
+            let mut d_gs = Vec::with_capacity(k_experts);
+            let mut d_us = Vec::with_capacity(k_experts);
+            let mut d_ds = Vec::with_capacity(k_experts);
+            let mut g_ptrs = Vec::with_capacity(k_experts);
+            let mut u_ptrs = Vec::with_capacity(k_experts);
+            let mut d_ptrs = Vec::with_capacity(k_experts);
+
+            let mut cpu_out = hidden_init.clone();
+            for i in 0..hidden {
+                cpu_out[i] += accum_init[i];
+            }
+
+            for e in 0..k_experts {
+                let seed_base = 0xBEEF_0000 + d_idx as u64 * 1009 + e as u64 * 97;
+                let wg = make_blocks(dtype, inter, hidden, seed_base);
+                let wu = make_blocks(dtype, inter, hidden, seed_base + 17);
+                let wd = make_blocks(dtype, hidden, inter, seed_base + 31);
+
+                let mut gv = vec![0.0f32; inter];
+                let mut uv = vec![0.0f32; inter];
+                let mut act = vec![0.0f32; inter];
+                let mut dv = vec![0.0f32; hidden];
+                matvec_quantized_cpu(dtype, &wg, inter, hidden, &x, &mut gv).unwrap();
+                matvec_quantized_cpu(dtype, &wu, inter, hidden, &x, &mut uv).unwrap();
+                for j in 0..inter {
+                    let s = gv[j] / (1.0 + (-gv[j]).exp());
+                    act[j] = s * uv[j];
+                }
+                matvec_quantized_cpu(dtype, &wd, hidden, inter, &act, &mut dv).unwrap();
+                for j in 0..hidden {
+                    cpu_out[j] += rws[e] * dv[j];
+                }
+
+                let dg = rt.alloc_device(wg.len()).unwrap();
+                let du = rt.alloc_device(wu.len()).unwrap();
+                let dd = rt.alloc_device(wd.len()).unwrap();
+                rt.upload(&dg, &wg).unwrap();
+                rt.upload(&du, &wu).unwrap();
+                rt.upload(&dd, &wd).unwrap();
+                g_ptrs.push(dg.ptr);
+                u_ptrs.push(du.ptr);
+                d_ptrs.push(dd.ptr);
+                d_gs.push(dg);
+                d_us.push(du);
+                d_ds.push(dd);
+            }
+
+            // Test 1-batch full K=6 -> d_hidden directly
+            rt.upload_f32(&d_accum, &accum_init).unwrap();
+            rt.upload_f32(&d_hidden, &hidden_init).unwrap();
+            rt.launch_moe_gate_up_batched(
+                dtype,
+                &g_ptrs,
+                &u_ptrs,
+                &d_x,
+                &d_g_batch,
+                &d_u_batch,
+                inter as u32,
+                hidden as u32,
+                1.0,
+            )
+            .unwrap();
+            rt.launch_swiglu(&d_g_batch, &d_u_batch, &d_act_batch, (k_experts * inter) as u32)
+                .unwrap();
+            rt.launch_moe_down_accum_batched(
+                dtype,
+                &d_ptrs,
+                &rws,
+                &d_act_batch,
+                Some(&d_accum),
+                Some(&d_hidden),
+                hidden as u32,
+                inter as u32,
+            )
+            .unwrap();
+            rt.sync_compute().unwrap();
+
+            let mut gpu_out = vec![0.0f32; hidden];
+            rt.download_f32(&d_hidden, &mut gpu_out).unwrap();
+
+            let mut max_abs = 0.0f32;
+            let mut max_rel = 0.0f32;
+            for i in 0..hidden {
+                assert!(gpu_out[i].is_finite(), "{dtype:?} produced non-finite output");
+                let diff = (cpu_out[i] - gpu_out[i]).abs();
+                let rel = diff / cpu_out[i].abs().max(1.0);
+                if diff > max_abs {
+                    max_abs = diff;
+                    max_rel = rel;
+                }
+            }
+            assert!(
+                max_rel < 1e-4,
+                "{dtype:?} batched MoE mismatch: max_abs={max_abs} max_rel={max_rel}"
+            );
+
+            // Also test 2-stage split (4 VRAM-hit experts -> accum, then 2 streamed experts -> hidden)!
+            if dtype == DType::IQ2S || dtype == DType::Q2_K {
+                rt.upload_f32(&d_accum, &accum_init).unwrap();
+                rt.upload_f32(&d_hidden, &hidden_init).unwrap();
+                // Stage A: first 4 experts accumulate into d_accum
+                rt.launch_moe_gate_up_batched(
+                    dtype,
+                    &g_ptrs[..4],
+                    &u_ptrs[..4],
+                    &d_x,
+                    &d_g_batch,
+                    &d_u_batch,
+                    inter as u32,
+                    hidden as u32,
+                    1.0,
+                )
+                .unwrap();
+                rt.launch_swiglu(&d_g_batch, &d_u_batch, &d_act_batch, (4 * inter) as u32)
+                    .unwrap();
+                rt.launch_moe_down_accum_batched(
+                    dtype,
+                    &d_ptrs[..4],
+                    &rws[..4],
+                    &d_act_batch,
+                    Some(&d_accum),
+                    None,
+                    hidden as u32,
+                    inter as u32,
+                )
+                .unwrap();
+                // Stage B: remaining 2 experts read d_accum and add directly into d_hidden
+                rt.launch_moe_gate_up_batched(
+                    dtype,
+                    &g_ptrs[4..],
+                    &u_ptrs[4..],
+                    &d_x,
+                    &d_g_batch,
+                    &d_u_batch,
+                    inter as u32,
+                    hidden as u32,
+                    1.0,
+                )
+                .unwrap();
+                rt.launch_swiglu(&d_g_batch, &d_u_batch, &d_act_batch, (2 * inter) as u32)
+                    .unwrap();
+                rt.launch_moe_down_accum_batched(
+                    dtype,
+                    &d_ptrs[4..],
+                    &rws[4..],
+                    &d_act_batch,
+                    Some(&d_accum),
+                    Some(&d_hidden),
+                    hidden as u32,
+                    inter as u32,
+                )
+                .unwrap();
+                rt.sync_compute().unwrap();
+                let mut gpu_2stage = vec![0.0f32; hidden];
+                rt.download_f32(&d_hidden, &mut gpu_2stage).unwrap();
+                let mut split_rel = 0.0f32;
+                let mut g1_g2_rel = 0.0f32;
+                let mut worst_i = 0usize;
+                for i in 0..hidden {
+                    let diff = (cpu_out[i] - gpu_2stage[i]).abs();
+                    let rel = diff / cpu_out[i].abs().max(1.0);
+                    if rel > split_rel {
+                        split_rel = rel;
+                        worst_i = i;
+                    }
+                    let d12 = (gpu_out[i] - gpu_2stage[i]).abs() / gpu_out[i].abs().max(1.0);
+                    g1_g2_rel = g1_g2_rel.max(d12);
+                }
+                eprintln!(
+                    "  [SPLIT] {:<7} worst row {worst_i}: cpu={:.5} gpu1={:.5} gpu2={:.5} rel={:.2e} (g1-g2={:.2e})",
+                    format!("{dtype:?}"),
+                    cpu_out[worst_i],
+                    gpu_out[worst_i],
+                    gpu_2stage[worst_i],
+                    split_rel,
+                    g1_g2_rel
+                );
+                assert!(split_rel < 1e-3, "{dtype:?} 2-stage split vs CPU mismatch: rel={split_rel}");
+                assert!(g1_g2_rel < 1e-4, "{dtype:?} 2-stage vs 1-stage GPU mismatch: rel={g1_g2_rel}");
+            }
+
+            // Benchmark old 30-launch loop vs new 3-launch Batched MoE on IQ2S & Q2_K!
+            if dtype == DType::IQ2S || dtype == DType::Q2_K {
+                let iters = 40;
+                let t_old = std::time::Instant::now();
+                for _ in 0..iters {
+                    for e in 0..k_experts {
+                        rt.launch_gemv_native(dtype, &d_gs[e], &d_x, &d_tmp_g, inter as u32, hidden as u32, 1.0).unwrap();
+                        rt.launch_gemv_native(dtype, &d_us[e], &d_x, &d_tmp_u, inter as u32, hidden as u32, 1.0).unwrap();
+                        rt.launch_swiglu(&d_tmp_g, &d_tmp_u, &d_tmp_act, inter as u32).unwrap();
+                        rt.launch_gemv_native(dtype, &d_ds[e], &d_tmp_act, &d_tmp_out, hidden as u32, inter as u32, 1.0).unwrap();
+                        rt.launch_axpy(&d_accum, &d_tmp_out, rws[e], hidden as u32).unwrap();
+                    }
+                    rt.launch_add_f32(&d_hidden, &d_accum, hidden as u32).unwrap();
+                }
+                rt.sync_compute().unwrap();
+                let us_old = t_old.elapsed().as_secs_f64() * 1e6 / iters as f64;
+
+                let t_new = std::time::Instant::now();
+                for _ in 0..iters {
+                    rt.launch_moe_gate_up_batched(dtype, &g_ptrs, &u_ptrs, &d_x, &d_g_batch, &d_u_batch, inter as u32, hidden as u32, 1.0).unwrap();
+                    rt.launch_swiglu(&d_g_batch, &d_u_batch, &d_act_batch, (k_experts * inter) as u32).unwrap();
+                    rt.launch_moe_down_accum_batched(dtype, &d_ptrs, &rws, &d_act_batch, Some(&d_accum), Some(&d_hidden), hidden as u32, inter as u32).unwrap();
+                }
+                rt.sync_compute().unwrap();
+                let us_new = t_new.elapsed().as_secs_f64() * 1e6 / iters as f64;
+
+                eprintln!(
+                    "  [BENCH] {:<7} K=6 (512x2048) | Old 31-launch: {:6.1} us -> New 3-launch: {:6.1} us ({:.2}x FASTER!)",
+                    format!("{dtype:?}"),
+                    us_old,
+                    us_new,
+                    us_old / us_new
+                );
+            } else {
+                eprintln!(
+                    "  [PASS]  {:<7} K=6 batched MoE | max_abs={:.2e} rel={:.2e}",
+                    format!("{dtype:?}"),
+                    max_abs,
+                    max_rel
+                );
+            }
+        }
     }
 }

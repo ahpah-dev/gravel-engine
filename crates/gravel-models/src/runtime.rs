@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -140,6 +140,224 @@ struct GpuScratch {
     staging: Mutex<PinnedStaging>,
     x_cap: usize,
     y_cap: usize,
+    /// Capacity in f32 elements of `d_g`, `d_u`, and `d_act` (`>= top_k * inter` for batched MoE!)
+    batch_act_cap: usize,
+}
+
+/// Per-size-class slab pool inside `PinnedRamPool` (zero padding waste across mixed-quant layers!).
+struct PinnedSizeClass {
+    slot_stride: usize,
+    chunk_slots: usize,
+    allocated_slots: usize,
+    chunks: Vec<PinnedHostBuffer>,
+    free_slots: VecDeque<usize>,
+    deferred_free: Vec<usize>,
+    in_flight: Vec<usize>,
+    map: HashMap<ExpertKey, (usize, usize)>,
+    order: VecDeque<ExpertKey>,
+}
+
+impl PinnedSizeClass {
+    fn new(slot_stride: usize) -> Self {
+        let stride = slot_stride.max(256);
+        let chunk_slots = ((32 * 1024 * 1024) / stride).clamp(1, 32);
+        Self {
+            slot_stride: stride,
+            chunk_slots,
+            allocated_slots: 0,
+            chunks: Vec::new(),
+            free_slots: VecDeque::new(),
+            deferred_free: Vec::new(),
+            in_flight: Vec::new(),
+            map: HashMap::new(),
+            order: VecDeque::new(),
+        }
+    }
+
+    #[inline]
+    fn slot_ptr(&self, slot_idx: usize) -> *mut u8 {
+        let chunk_idx = slot_idx / self.chunk_slots;
+        let within = slot_idx % self.chunk_slots;
+        unsafe { self.chunks[chunk_idx].ptr.add(within * self.slot_stride) }
+    }
+
+    #[inline]
+    fn on_compute_synced(&mut self) {
+        for s in self.deferred_free.drain(..) {
+            self.free_slots.push_back(s);
+        }
+        self.in_flight.clear();
+    }
+
+    #[inline]
+    fn mark_in_flight(&mut self, slot_idx: usize) {
+        if !self.in_flight.contains(&slot_idx) {
+            self.in_flight.push(slot_idx);
+        }
+    }
+
+    #[inline]
+    fn defer_free(&mut self, slot_idx: usize) {
+        self.mark_in_flight(slot_idx);
+        self.deferred_free.push(slot_idx);
+    }
+}
+
+/// Strictly RAM-capped, page-locked (`cuMemHostAlloc`) Multi-Bucket Tier-1 Expert RAM Arena.
+///
+/// Packs every layer at its EXACT `slot_bytes` (zero padding waste!) across shared `cap_bytes`
+/// (`<= 2.0 GiB`), eliminating Windows `VirtualAlloc` page faults AND CPU `memcpy` on RAM hits!
+struct PinnedRamPool {
+    gpu: Arc<BlackwellRuntime>,
+    cap_bytes: usize,
+    allocated_bytes: usize,
+    buckets: HashMap<usize, PinnedSizeClass>,
+    alloc_capped: bool,
+}
+
+impl PinnedRamPool {
+    fn new(gpu: Arc<BlackwellRuntime>, cap_bytes: usize, min_slot_bytes: usize) -> Option<Self> {
+        if cap_bytes < min_slot_bytes.max(256) {
+            return None;
+        }
+        Some(Self {
+            gpu,
+            cap_bytes,
+            allocated_bytes: 0,
+            buckets: HashMap::new(),
+            alloc_capped: false,
+        })
+    }
+
+    #[inline]
+    fn used_bytes(&self) -> usize {
+        self.allocated_bytes
+    }
+
+    #[inline]
+    fn on_compute_synced(&mut self) {
+        for b in self.buckets.values_mut() {
+            b.on_compute_synced();
+        }
+    }
+
+    #[inline]
+    fn defer_free(&mut self, slot_bytes: usize, slot_idx: usize) {
+        if let Some(b) = self.buckets.get_mut(&slot_bytes) {
+            b.defer_free(slot_idx);
+        }
+    }
+
+    /// Look up a resident expert for zero-copy streaming DMA (marks slot in-flight).
+    fn get_for_stream(&mut self, key: ExpertKey, slot_bytes: usize) -> Option<(*const u8, usize)> {
+        let b = self.buckets.get_mut(&slot_bytes)?;
+        let &(slot_idx, len) = b.map.get(&key)?;
+        if len != slot_bytes {
+            return None;
+        }
+        b.mark_in_flight(slot_idx);
+        Some((b.slot_ptr(slot_idx) as *const u8, len))
+    }
+
+    /// Remove a resident expert for VRAM promotion (defers slot recycling until next GPU sync).
+    fn take_for_promotion(
+        &mut self,
+        key: ExpertKey,
+        slot_bytes: usize,
+    ) -> Option<(*const u8, usize)> {
+        let b = self.buckets.get_mut(&slot_bytes)?;
+        let &(slot_idx, len) = b.map.get(&key)?;
+        if len != slot_bytes {
+            return None;
+        }
+        b.map.remove(&key);
+        b.defer_free(slot_idx);
+        Some((b.slot_ptr(slot_idx) as *const u8, len))
+    }
+
+    /// Claim a writable pinned slot of exact size `slot_bytes` (reusing free slots, lazily
+    /// growing ~32 MiB chunks up to shared `cap_bytes`, or FIFO-evicting inside this size class).
+    /// Returns `(slot_idx, ptr, evicted_victim: Option<(ExpertKey, Vec<u8>)>)` so evicted Tier-1A
+    /// pinned experts can spill cleanly into Tier-1B pageable RAM instead of being lost to NVMe!
+    fn claim_slot(
+        &mut self,
+        slot_bytes: usize,
+        victim_slab: Option<&mut BoundedRamPool>,
+    ) -> Option<(usize, *mut u8, Option<(ExpertKey, Vec<u8>)>)> {
+        let stride = slot_bytes.max(256);
+        let b = self
+            .buckets
+            .entry(stride)
+            .or_insert_with(|| PinnedSizeClass::new(stride));
+
+        if let Some(slot_idx) = b.free_slots.pop_front() {
+            b.mark_in_flight(slot_idx);
+            return Some((slot_idx, b.slot_ptr(slot_idx), None));
+        }
+
+        if !self.alloc_capped && self.allocated_bytes + stride <= self.cap_bytes {
+            let rem_slots = (self.cap_bytes - self.allocated_bytes) / stride;
+            let n = b.chunk_slots.min(rem_slots);
+            if n > 0 {
+                let bytes = n * stride;
+                match self.gpu.alloc_pinned(bytes) {
+                    Ok(buf) => {
+                        let base = b.allocated_slots;
+                        b.chunks.push(buf);
+                        b.allocated_slots += n;
+                        self.allocated_bytes += bytes;
+                        for i in 1..n {
+                            b.free_slots.push_back(base + i);
+                        }
+                        b.mark_in_flight(base);
+                        return Some((base, b.slot_ptr(base), None));
+                    }
+                    Err(_) => {
+                        self.alloc_capped = true;
+                    }
+                }
+            }
+        }
+
+        let attempts = b.order.len();
+        for _ in 0..attempts {
+            let cand_key = b.order.pop_front()?;
+            let Some(&(slot_idx, len)) = b.map.get(&cand_key) else {
+                continue;
+            };
+            if b.in_flight.contains(&slot_idx) {
+                b.order.push_back(cand_key);
+                continue;
+            }
+            b.map.remove(&cand_key);
+            let ptr = b.slot_ptr(slot_idx);
+            let victim = if let Some(pool) = victim_slab {
+                let mut slab = pool.alloc_slab(len);
+                unsafe {
+                    slab.copy_from_slice(std::slice::from_raw_parts(ptr as *const u8, len));
+                }
+                Some((cand_key, slab))
+            } else {
+                None
+            };
+            b.mark_in_flight(slot_idx);
+            return Some((slot_idx, ptr, victim));
+        }
+        None
+    }
+
+    /// Commit a freshly Direct-NVMe-populated pinned slot into Tier-1 RAM!
+    fn commit_slot(&mut self, key: ExpertKey, slot_bytes: usize, slot_idx: usize) {
+        if let Some(b) = self.buckets.get_mut(&slot_bytes.max(256)) {
+            if let Some((old_slot, _)) = b.map.insert(key, (slot_idx, slot_bytes)) {
+                if old_slot != slot_idx {
+                    b.defer_free(old_slot);
+                }
+            }
+            b.order.push_back(key);
+            b.mark_in_flight(slot_idx);
+        }
+    }
 }
 
 /// Reusable host scratch buffers owned by `GravelEngine` (zero per-token Vec allocations in the hot path!).
@@ -156,6 +374,7 @@ struct CpuScratch {
     head_tmp: Vec<f32>,
     loop_residual_anchor: Vec<f32>,
     embd_raw: Vec<u8>,
+    logits: Vec<f32>,
 }
 
 /// Precomputed per-layer tensor names & metadata (eliminates ~500 `format!()` String allocs/token!).
@@ -233,8 +452,11 @@ pub struct GravelEngine {
     /// (zero per-miss `cuMemAlloc` and zero Windows WDDM Shared Memory spill!).
     vram_expert_arena: Option<DeviceBuffer>,
     /// Frequency counter for non-VRAM tail experts: promotes a tail expert into the VRAM arena
-    /// only after `>= 3` hits so 1-hit cold experts stream via `d_stream_ring` without thrashing VRAM!
+    /// only after `>= 4` hits so 1-hit cold experts stream via `d_stream_ring` without thrashing VRAM!
     tail_hit_counts: HashMap<ExpertKey, u8>,
+    /// Zero-copy page-locked Tier-1 RAM arena (active on GPU runs — eliminates CPU memcpy + VirtualAlloc!)
+    pinned_ram_pool: Option<PinnedRamPool>,
+    /// Fallback pageable RAM pool (used only for CPU-only / non-native transcoded experts)
     ram_pool: BoundedRamPool,
     prefetcher: ExpertPrefetcher,
     kv_state: ModelKvState,
@@ -473,6 +695,7 @@ impl GravelEngine {
             head_tmp: vec![0.0f32; config.head_dim.max(1)],
             loop_residual_anchor: vec![0.0f32; h],
             embd_raw: vec![0u8; embd_row_bytes],
+            logits: vec![0.0f32; config.vocab_size.max(1)],
         };
 
         // Compute exact native-quant expert byte layout for EVERY MoE layer!
@@ -568,6 +791,7 @@ impl GravelEngine {
         }
 
         // Allocate reusable GPU scratchpad + page-locked pinned host staging ONCE!
+        let batch_act_cap = max_in.max(config.top_k.max(1) * inter.max(1));
         let gpu_scratch = if let Some(rt) = &gpu {
             let allocs_base = (
                 rt.alloc_device(h.max(1) * 4),
@@ -579,9 +803,9 @@ impl GravelEngine {
                 rt.alloc_device(q_dim.max(1) * 4),
                 rt.alloc_device(k_cap * 4),
                 rt.alloc_device(k_cap * 4),
-                rt.alloc_device(max_in * 4),
-                rt.alloc_device(max_in * 4),
-                rt.alloc_device(max_in * 4),
+                rt.alloc_device(batch_act_cap * 4),
+                rt.alloc_device(batch_act_cap * 4),
+                rt.alloc_device(batch_act_cap * 4),
                 rt.alloc_device(max_out * 4),
                 rt.alloc_device(h.max(1) * 4),
                 rt.alloc_device(config.num_experts.max(1) * 4),
@@ -651,6 +875,7 @@ impl GravelEngine {
                         }),
                         x_cap: max_in,
                         y_cap: max_out,
+                        batch_act_cap,
                     })
                 } else {
                     None
@@ -680,7 +905,7 @@ impl GravelEngine {
                 let (free, _) =
                     rt.mem_info().unwrap_or((4 * 1024 * 1024 * 1024, 12 * 1024 * 1024 * 1024));
                 let headroom: u64 = if cfg!(windows) {
-                    1024 * 1024 * 1024 // 1.0 GiB WDDM headroom (~8,742 VRAM slots on RTX 5070!)
+                    1280 * 1024 * 1024 // 1.25 GiB WDDM headroom prevents output.weight spill to System RAM!
                 } else {
                     512 * 1024 * 1024
                 };
@@ -789,7 +1014,29 @@ impl GravelEngine {
             layer_vram_buffers.push(HashMap::new());
         }
 
-        let ram_pool = BoundedRamPool::new(engine_cfg.ram_cap_bytes);
+        // On Windows WDDM, cap page-locked `cuMemHostAlloc` at 1.0 GiB so WDDM never evicts
+        // resident GDDR7 tensors (like the 252 MiB LM head!) to System RAM, and give the remaining
+        // budget (up to strict `ram_cap_bytes`, <= 2.0 GiB total) to pageable Tier-1B `ram_pool`!
+        let pinned_cap_bytes = if cfg!(windows) {
+            engine_cfg.ram_cap_bytes.min(1280 * 1024 * 1024)
+        } else {
+            engine_cfg.ram_cap_bytes
+        };
+        let pinned_ram_pool = if let Some(rt) = &gpu {
+            if !moe_layer_indices.is_empty() && max_slot_bytes > 256 {
+                PinnedRamPool::new(Arc::clone(rt), pinned_cap_bytes, max_slot_bytes)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let pageable_cap_bytes = if pinned_ram_pool.is_some() {
+            engine_cfg.ram_cap_bytes.saturating_sub(pinned_cap_bytes)
+        } else {
+            engine_cfg.ram_cap_bytes
+        };
+        let ram_pool = BoundedRamPool::new(pageable_cap_bytes);
         let kv_state = ModelKvState::new(&config, engine_cfg.context_length);
 
         Ok(Self {
@@ -812,6 +1059,7 @@ impl GravelEngine {
             layer_vram_buffers,
             vram_expert_arena,
             tail_hit_counts: HashMap::new(),
+            pinned_ram_pool,
             ram_pool,
             prefetcher: ExpertPrefetcher::new(),
             kv_state,
@@ -847,8 +1095,13 @@ impl GravelEngine {
             s.active_vram_slots += c.stats.active_vram_slots;
             s.max_vram_slots += c.stats.max_vram_slots;
         }
-        s.ram_used_bytes = self.ram_pool.used_bytes() as u64;
-        s.ram_cap_bytes = self.ram_pool.cap_bytes() as u64;
+        s.ram_used_bytes = self
+            .pinned_ram_pool
+            .as_ref()
+            .map(|p| p.used_bytes())
+            .unwrap_or(0) as u64
+            + self.ram_pool.used_bytes() as u64;
+        s.ram_cap_bytes = self.engine_cfg.ram_cap_bytes as u64;
         s
     }
 
@@ -1089,7 +1342,8 @@ impl GravelEngine {
         let has_shexp = self.layer_meta[layer].has_shexp;
         let mut shexp_done_on_gpu = false;
         let mut d_x2_loaded = d_x2_preloaded;
-        let mut d_accum_initialized = false;
+        let mut d_accum_has_data = false;
+        let mut phase_a_synced = false;
 
         // Phase A: Batch (previous layer's queued work + this layer's GPU attention +)
         //          Router + 100% GPU Shared Expert -> ONE single `sync_compute()`!
@@ -1103,12 +1357,15 @@ impl GravelEngine {
                         gpu.upload_f32_compute_async(&scratch.d_x2, &st.h_in, h)?;
                         d_x2_loaded = true;
                     }
-                    launch_zero_gpu(gpu, scratch, &scratch.d_accum, h)?;
-                    d_accum_initialized = true;
 
                     launch_resident_gemv(gpu, router_res, &scratch.d_x2, &scratch.d_router)?;
+                    // Start router logits D2H + record `ev_router_ready` BEFORE Shared Expert
+                    // so CPU wakes up and starts routing/DMA/NVMe WHILE RTX 5070 runs Shared Expert!
+                    gpu.download_f32_compute_async(&scratch.d_router, &mut st.h_out, num_experts)?;
+                    gpu.record_router_ready()?;
 
-                    // Queue 100% GPU Shared Expert into `d_accum` in the SAME stream batch!
+                    // Queue 100% GPU Shared Expert DIRECTLY into `d_accum` (eliminates BOTH
+                    // `launch_zero_f32` AND `launch_add_f32` — 94 fewer launches/tok!)
                     if has_shexp {
                         if let (Some(sg), Some(su), Some(sd)) = (
                             self.resident_gpu_tensors.get(&self.layer_meta[layer].ffn_gate_shexp),
@@ -1121,7 +1378,7 @@ impl GravelEngine {
                                 && su.cols == h
                                 && sd.rows == h
                                 && sd.cols == si
-                                && si <= scratch.x_cap
+                                && si <= scratch.batch_act_cap
                             {
                                 if activation == FfnActivation::SwiGlu
                                     && sg.dtype == DType::NVFP4
@@ -1138,8 +1395,26 @@ impl GravelEngine {
                                         su.tensor_scale,
                                     )?;
                                 } else {
-                                    launch_resident_gemv(gpu, sg, &scratch.d_x2, &scratch.d_g)?;
-                                    launch_resident_gemv(gpu, su, &scratch.d_x2, &scratch.d_u)?;
+                                    if sg.dtype == su.dtype
+                                        && sg.tensor_scale == 1.0
+                                        && su.tensor_scale == 1.0
+                                        && BlackwellRuntime::supports_batched_moe_dtype(sg.dtype, h)
+                                    {
+                                        gpu.launch_moe_gate_up_batched(
+                                            sg.dtype,
+                                            &[sg.buf.ptr],
+                                            &[su.buf.ptr],
+                                            &scratch.d_x2,
+                                            &scratch.d_g,
+                                            &scratch.d_u,
+                                            si as u32,
+                                            h as u32,
+                                            1.0,
+                                        )?;
+                                    } else {
+                                        launch_resident_gemv(gpu, sg, &scratch.d_x2, &scratch.d_g)?;
+                                        launch_resident_gemv(gpu, su, &scratch.d_x2, &scratch.d_u)?;
+                                    }
                                     match activation {
                                         FfnActivation::SwiGlu => {
                                             gpu.launch_swiglu(&scratch.d_g, &scratch.d_u, &scratch.d_act, si as u32)?;
@@ -1149,18 +1424,24 @@ impl GravelEngine {
                                         }
                                     }
                                 }
-                                launch_resident_gemv(gpu, sd, &scratch.d_act, &scratch.d_out)?;
-                                gpu.launch_add_f32(&scratch.d_accum, &scratch.d_out, h as u32)?;
+                                // Write shared-expert output directly into `d_accum`!
+                                launch_resident_gemv(gpu, sd, &scratch.d_act, &scratch.d_accum)?;
                                 shexp_done_on_gpu = true;
+                                d_accum_has_data = true;
                             }
                         }
                     }
 
-                    gpu.download_f32_compute_async(&scratch.d_router, &mut st.h_out, num_experts)?;
-                    gpu.sync_compute()?;
+                    gpu.sync_router_ready()?;
+                    phase_a_synced = true;
                     self.cpu_scratch.router_logits[..num_experts]
                         .copy_from_slice(&st.h_out.as_f32_slice()[..num_experts]);
                 }
+            }
+        }
+        if phase_a_synced {
+            if let Some(pool) = &mut self.pinned_ram_pool {
+                pool.on_compute_synced();
             }
         }
 
@@ -1221,53 +1502,117 @@ impl GravelEngine {
             let u_disk_stride = u_info.dtype.bytes_for_elements(h) * inter;
             let d_disk_stride = d_info.dtype.bytes_for_elements(inter) * h;
 
-            // Ensure `d_x2` holds `normed` and `d_accum` is initialized
-            if !d_x2_loaded || !d_accum_initialized {
+            // Ensure `d_x2` holds `normed`
+            if !d_x2_loaded {
                 let gpu = self.gpu.as_ref().unwrap();
                 let scratch = self.gpu_scratch.as_ref().unwrap();
-                if !d_x2_loaded {
-                    let mut st = scratch.staging.lock().unwrap();
-                    st.h_in.as_mut_f32_slice()[..h].copy_from_slice(&self.cpu_scratch.normed[..h]);
-                    gpu.upload_f32_compute_async(&scratch.d_x2, &st.h_in, h)?;
-                }
-                if !d_accum_initialized {
-                    launch_zero_gpu(gpu, scratch, &scratch.d_accum, h)?;
-                }
+                let mut st = scratch.staging.lock().unwrap();
+                st.h_in.as_mut_f32_slice()[..h].copy_from_slice(&self.cpu_scratch.normed[..h]);
+                gpu.upload_f32_compute_async(&scratch.d_x2, &st.h_in, h)?;
             }
 
-            // 1. Partition selected experts into:
-            //    (a) VRAM hits -> run straight from `vram_expert_arena` (0 transfer!)
-            //    (b) Tail RAM hits -> stream straight from `ram_pool` -> `h_experts` -> `d_stream_ring`
-            //        (ZERO Vec alloc, ZERO D2H, ZERO sync, ZERO VRAM thrashing!)
-            //    (c) Cold NVMe misses -> 8-handle QD=8 parallel Direct-NVMe fetch!
-            let mut ready_slots: Vec<(usize, f32)> = Vec::with_capacity(selected.len());
-            let mut ready_stream_slots: Vec<(GpuExpertSlot, f32)> = Vec::new();
-            // (exp_id, weight, promote_to_vram, pre_allocated_buf)
-            let mut nvme_misses: Vec<(usize, f32, bool, Vec<u8>)> = Vec::new();
-            let mut pinned_idx = 0usize;
+            let can_write_hidden = *d_hidden_live && !(has_shexp && !shexp_done_on_gpu);
             let fully_native = layout.is_fully_native();
 
+            // 1. Two-pass partition for TRUE 3-WAY HARDWARE OVERLAP:
+            //    Pass 1: Collect all VRAM-arena hits (`vram_hits`) immediately.
+            //    Pass 2: Issue ZERO-COPY pinned H2D transfers onto `dma_stream` for Tier-1 RAM hits
+            //            and claim writable pinned slots for cold Tier-2 NVMe misses!
+            let mut vram_hits: Vec<(usize, f32)> = Vec::with_capacity(selected.len());
+            let mut misses_to_resolve: Vec<(usize, f32)> = Vec::new();
+            let mut stage2_vram_slots: Vec<(usize, f32)> = Vec::new();
+            let mut stage2_stream_slots: Vec<(GpuExpertSlot, f32)> = Vec::new();
+            // (exp_id, weight, promote_to_vram, optional_pinned_slot: Option<(slot_idx, ptr_usize)>, fallback_vec)
+            let mut nvme_misses: Vec<(usize, f32, bool, Option<(usize, usize)>, Vec<u8>)> =
+                Vec::new();
+            let mut stream_idx_next = 0usize;
+            let mut h_exp_idx_next = 0usize;
+            let mut dma_queued = false;
+            let mut dma_synced_from_compute = phase_a_synced;
+
             let t_partition_dma = Instant::now();
+            // Pass 1: Identify all VRAM hits first
             {
-                let gpu = self.gpu.as_ref().unwrap();
-                let scratch = self.gpu_scratch.as_ref().unwrap();
+                let cache = self.layer_vram_caches[layer].as_mut().unwrap();
                 for &(exp_id, weight) in &selected {
                     let key = ExpertKey::new(layer, exp_id);
-                    // (a) VRAM Hit?
-                    {
-                        let cache = self.layer_vram_caches[layer].as_mut().unwrap();
-                        if let Some(existing_slot_id) = cache.contains(key) {
-                            if self.layer_vram_buffers[layer].contains_key(&existing_slot_id) {
-                                if let SlotDecision::Hit { slot_id } = cache.access(key) {
-                                    ready_slots.push((slot_id, weight));
-                                    continue;
-                                }
+                    if let Some(existing_slot_id) = cache.contains(key) {
+                        if self.layer_vram_buffers[layer].contains_key(&existing_slot_id) {
+                            if let SlotDecision::Hit { slot_id } = cache.access(key) {
+                                vram_hits.push((slot_id, weight));
+                                continue;
                             }
                         }
                     }
+                    misses_to_resolve.push((exp_id, weight));
+                }
+            }
 
-                    // Decide whether this miss should enter VRAM (initial fill OR proven-hot >= 3 hits)
-                    // or stream non-destructively via `d_stream_ring` (ZERO VRAM thrashing, ZERO D2H!)
+            // FAST PATH (majority of warm layers!): 100% VRAM hit -> ONE 3-kernel batched launch
+            // straight into `d_hidden`, ZERO DMA, ZERO sync!!
+            if misses_to_resolve.is_empty() {
+                self.profile.moe_evict_dma_ms += t_partition_dma.elapsed().as_secs_f64() * 1000.0;
+                let t_gpu_exp = Instant::now();
+                let gpu = self.gpu.as_ref().unwrap();
+                let scratch = self.gpu_scratch.as_ref().unwrap();
+                launch_moe_batch_group(
+                    gpu,
+                    scratch,
+                    &self.layer_vram_buffers[layer],
+                    &vram_hits,
+                    &[],
+                    h,
+                    inter,
+                    activation,
+                    &mut d_accum_has_data,
+                    can_write_hidden,
+                )?;
+                if can_write_hidden {
+                    self.profile.moe_gpu_ms += t_gpu_exp.elapsed().as_secs_f64() * 1000.0;
+                    return Ok(());
+                }
+                {
+                    let mut st = scratch.staging.lock().unwrap();
+                    gpu.download_f32_compute_async(&scratch.d_accum, &mut st.h_out, h)?;
+                    gpu.sync_compute()?;
+                    self.cpu_scratch.ffn_accum[..h].copy_from_slice(&st.h_out.as_f32_slice()[..h]);
+                }
+                if let Some(pool) = &mut self.pinned_ram_pool {
+                    pool.on_compute_synced();
+                }
+                self.profile.moe_gpu_ms += t_gpu_exp.elapsed().as_secs_f64() * 1000.0;
+                // Fall through to shared-expert CPU fallback below
+                if has_shexp && !shexp_done_on_gpu {
+                    if *d_hidden_live {
+                        let mut st = scratch.staging.lock().unwrap();
+                        gpu.download_f32_compute_async(&scratch.d_hidden, &mut st.h_out, h)?;
+                        gpu.sync_compute()?;
+                        self.cpu_scratch.hidden[..h].copy_from_slice(&st.h_out.as_f32_slice()[..h]);
+                        *d_hidden_live = false;
+                    }
+                    let normed_copy = self.cpu_scratch.normed[..h].to_vec();
+                    let mut shexp_out = vec![0.0f32; h];
+                    let sg_name = self.layer_meta[layer].ffn_gate_shexp.clone();
+                    let su_name = self.layer_meta[layer].ffn_up_shexp.clone();
+                    let sd_name = self.layer_meta[layer].ffn_down_shexp.clone();
+                    self.run_resident_mlp_into(&sg_name, &su_name, &sd_name, &normed_copy, h, si, &mut shexp_out)?;
+                    for i in 0..h {
+                        self.cpu_scratch.ffn_accum[i] += shexp_out[i];
+                    }
+                }
+                for i in 0..h {
+                    self.cpu_scratch.hidden[i] += self.cpu_scratch.ffn_accum[i];
+                }
+                return Ok(());
+            }
+
+            // Pass 2: Resolve misses (Zero-Copy Pinned Tier-1 RAM hits -> immediate `dma_stream`!)
+            {
+                let gpu = self.gpu.as_ref().unwrap();
+                let scratch = self.gpu_scratch.as_ref().unwrap();
+                let max_stream_slots = scratch.d_stream_ring.len / scratch.stream_slot_stride.max(1);
+                for &(exp_id, weight) in &misses_to_resolve {
+                    let key = ExpertKey::new(layer, exp_id);
                     let vram_has_free = !self.layer_vram_caches[layer].as_ref().unwrap().is_full();
                     let promote_to_vram = if vram_has_free {
                         true
@@ -1282,9 +1627,156 @@ impl GravelEngine {
                         }
                     };
 
-                    // (b) Disjoint Tier-1 RAM Hit? Copy straight into pinned buffer -> async H2D!
-                    //     ZERO Vec<u8> alloc, ZERO VirtualAlloc, ZERO D2H, ZERO sync!
+                    // (b1) Zero-Copy Pinned Tier-1 RAM Hit -> direct `dma_stream` H2D (0 memcpy!)
                     if fully_native {
+                        if let Some(pool) = &mut self.pinned_ram_pool {
+                            if promote_to_vram && self.vram_expert_arena.is_some() {
+                                if let Some((src_ptr, payload_len)) =
+                                    pool.take_for_promotion(key, layout.slot_bytes)
+                                {
+                                    self.layer_vram_caches[layer].as_mut().unwrap().stats.ram_hits += 1;
+                                    let slot_id = match self.layer_vram_caches[layer]
+                                        .as_mut()
+                                        .unwrap()
+                                        .access(key)
+                                    {
+                                        SlotDecision::Hit { slot_id }
+                                        | SlotDecision::Miss { slot_id, .. } => slot_id,
+                                    };
+                                    // Edge-case guard when `layer_vram_slots < top_k`
+                                    if vram_hits.iter().any(|&(sid, _)| sid == slot_id)
+                                        || stage2_vram_slots.iter().any(|&(sid, _)| sid == slot_id)
+                                    {
+                                        if !vram_hits.is_empty() {
+                                            launch_moe_batch_group(
+                                                gpu,
+                                                scratch,
+                                                &self.layer_vram_buffers[layer],
+                                                &vram_hits,
+                                                &[],
+                                                h,
+                                                inter,
+                                                activation,
+                                                &mut d_accum_has_data,
+                                                false,
+                                            )?;
+                                            vram_hits.clear();
+                                        }
+                                        if dma_queued {
+                                            gpu.sync_dma_into_compute()?;
+                                            dma_queued = false;
+                                        }
+                                        if !stage2_vram_slots.is_empty() || !stage2_stream_slots.is_empty() {
+                                            launch_moe_batch_group(
+                                                gpu,
+                                                scratch,
+                                                &self.layer_vram_buffers[layer],
+                                                &stage2_vram_slots,
+                                                &stage2_stream_slots,
+                                                h,
+                                                inter,
+                                                activation,
+                                                &mut d_accum_has_data,
+                                                false,
+                                            )?;
+                                            stage2_vram_slots.clear();
+                                            stage2_stream_slots.clear();
+                                            stream_idx_next = 0;
+                                        }
+                                        gpu.sync_compute()?;
+                                        dma_synced_from_compute = true;
+                                    }
+                                    let arena = self.vram_expert_arena.as_ref().unwrap();
+                                    let slot_base = layout.arena_base + slot_id * layout.slot_bytes;
+                                    if slot_base + layout.slot_bytes <= arena.len {
+                                        if !dma_synced_from_compute {
+                                            gpu.sync_compute_into_dma()?;
+                                            dma_synced_from_compute = true;
+                                        }
+                                        let slot_view = arena.sub_view(slot_base, layout.slot_bytes);
+                                        unsafe {
+                                            gpu.upload_pinned_ptr_async(
+                                                &slot_view,
+                                                src_ptr,
+                                                payload_len,
+                                                true,
+                                            )?;
+                                        }
+                                        dma_queued = true;
+                                        self.layer_vram_buffers[layer].insert(
+                                            slot_id,
+                                            GpuExpertSlot {
+                                                dg: arena.sub_view(slot_base + layout.g_off, layout.g_bytes),
+                                                g_dtype: layout.g_gpu_dtype,
+                                                s_gate: 1.0,
+                                                du: arena.sub_view(slot_base + layout.u_off, layout.u_bytes),
+                                                u_dtype: layout.u_gpu_dtype,
+                                                s_up: 1.0,
+                                                dd: arena.sub_view(slot_base + layout.d_off, layout.d_bytes),
+                                                d_dtype: layout.d_gpu_dtype,
+                                                s_down: 1.0,
+                                            },
+                                        );
+                                        stage2_vram_slots.push((slot_id, weight));
+                                        continue;
+                                    }
+                                }
+                            } else if let Some((src_ptr, payload_len)) =
+                                pool.get_for_stream(key, layout.slot_bytes)
+                            {
+                                self.layer_vram_caches[layer].as_mut().unwrap().stats.ram_hits += 1;
+                                if stream_idx_next >= max_stream_slots {
+                                    if !vram_hits.is_empty() {
+                                        launch_moe_batch_group(
+                                            gpu, scratch, &self.layer_vram_buffers[layer],
+                                            &vram_hits, &[], h, inter, activation, &mut d_accum_has_data, false,
+                                        )?;
+                                        vram_hits.clear();
+                                    }
+                                    if dma_queued {
+                                        gpu.sync_dma_into_compute()?;
+                                    }
+                                    launch_moe_batch_group(
+                                        gpu, scratch, &self.layer_vram_buffers[layer],
+                                        &stage2_vram_slots, &stage2_stream_slots, h, inter, activation, &mut d_accum_has_data, false,
+                                    )?;
+                                    stage2_vram_slots.clear();
+                                    stage2_stream_slots.clear();
+                                    gpu.sync_compute()?;
+                                    stream_idx_next = 0;
+                                    dma_synced_from_compute = true;
+                                }
+                                if !dma_synced_from_compute {
+                                    gpu.sync_compute_into_dma()?;
+                                    dma_synced_from_compute = true;
+                                }
+                                let sidx = stream_idx_next;
+                                stream_idx_next += 1;
+                                let ring_off = sidx * scratch.stream_slot_stride;
+                                let dst_view = scratch.d_stream_ring.sub_view(ring_off, payload_len);
+                                unsafe {
+                                    gpu.upload_pinned_ptr_async(&dst_view, src_ptr, payload_len, true)?;
+                                }
+                                dma_queued = true;
+                                stage2_stream_slots.push((
+                                    GpuExpertSlot {
+                                        dg: scratch.d_stream_ring.sub_view(ring_off + layout.g_off, layout.g_bytes),
+                                        g_dtype: layout.g_gpu_dtype,
+                                        s_gate: 1.0,
+                                        du: scratch.d_stream_ring.sub_view(ring_off + layout.u_off, layout.u_bytes),
+                                        u_dtype: layout.u_gpu_dtype,
+                                        s_up: 1.0,
+                                        dd: scratch.d_stream_ring.sub_view(ring_off + layout.d_off, layout.d_bytes),
+                                        d_dtype: layout.d_gpu_dtype,
+                                        s_down: 1.0,
+                                    },
+                                    weight,
+                                ));
+                                continue;
+                            }
+                        }
+                        // (b2) Tier-1B Pageable RAM Hit (overflow from 1 GiB Tier-1A Pinned RAM!)
+                        //      Still 10x faster than NVMe & consumes ZERO WDDM GPU commit!
                         let ram_hit_len = self
                             .ram_pool
                             .get(key)
@@ -1293,7 +1785,6 @@ impl GravelEngine {
                         if let Some(payload_len) = ram_hit_len {
                             self.layer_vram_caches[layer].as_mut().unwrap().stats.ram_hits += 1;
                             if promote_to_vram && self.vram_expert_arena.is_some() {
-                                // Promote proven-hot RAM expert into VRAM arena & free its RAM slot!
                                 let packed = self.ram_pool.take(key).unwrap();
                                 let slot_id = match self.layer_vram_caches[layer]
                                     .as_mut()
@@ -1303,21 +1794,31 @@ impl GravelEngine {
                                     SlotDecision::Hit { slot_id }
                                     | SlotDecision::Miss { slot_id, .. } => slot_id,
                                 };
-                                if ready_slots.iter().any(|&(sid, _)| sid == slot_id) {
-                                    queue_gpu_experts_into_accum(
-                                        gpu,
-                                        scratch,
-                                        &self.layer_vram_buffers[layer],
-                                        &ready_slots,
-                                        &ready_stream_slots,
-                                        h,
-                                        inter,
-                                        activation,
-                                    )?;
+                                if vram_hits.iter().any(|&(sid, _)| sid == slot_id)
+                                    || stage2_vram_slots.iter().any(|&(sid, _)| sid == slot_id)
+                                {
+                                    if !vram_hits.is_empty() {
+                                        launch_moe_batch_group(
+                                            gpu, scratch, &self.layer_vram_buffers[layer],
+                                            &vram_hits, &[], h, inter, activation, &mut d_accum_has_data, false,
+                                        )?;
+                                        vram_hits.clear();
+                                    }
+                                    if dma_queued {
+                                        gpu.sync_dma_into_compute()?;
+                                        dma_queued = false;
+                                    }
+                                    if !stage2_vram_slots.is_empty() || !stage2_stream_slots.is_empty() {
+                                        launch_moe_batch_group(
+                                            gpu, scratch, &self.layer_vram_buffers[layer],
+                                            &stage2_vram_slots, &stage2_stream_slots, h, inter, activation, &mut d_accum_has_data, false,
+                                        )?;
+                                        stage2_vram_slots.clear();
+                                        stage2_stream_slots.clear();
+                                        stream_idx_next = 0;
+                                    }
                                     gpu.sync_compute()?;
-                                    ready_slots.clear();
-                                    ready_stream_slots.clear();
-                                    pinned_idx = 0;
+                                    dma_synced_from_compute = true;
                                 }
                                 let arena = self.vram_expert_arena.as_ref().unwrap();
                                 let slot_base = layout.arena_base + slot_id * layout.slot_bytes;
@@ -1325,14 +1826,14 @@ impl GravelEngine {
                                     let slot_view = arena.sub_view(slot_base, layout.slot_bytes);
                                     {
                                         let mut st = scratch.staging.lock().unwrap();
-                                        if pinned_idx >= st.h_experts.len() {
+                                        if h_exp_idx_next >= st.h_experts.len() {
                                             gpu.sync_compute()?;
-                                            pinned_idx = 0;
+                                            h_exp_idx_next = 0;
                                         }
-                                        let pbuf = &mut st.h_experts[pinned_idx];
+                                        let pbuf = &mut st.h_experts[h_exp_idx_next];
+                                        h_exp_idx_next += 1;
                                         pbuf.as_mut_slice()[..payload_len].copy_from_slice(&packed);
                                         gpu.upload_bytes_compute_async(&slot_view, pbuf, payload_len)?;
-                                        pinned_idx += 1;
                                     }
                                     self.layer_vram_buffers[layer].insert(
                                         slot_id,
@@ -1349,30 +1850,50 @@ impl GravelEngine {
                                         },
                                     );
                                     self.ram_pool.recycle_slab(packed);
-                                    ready_slots.push((slot_id, weight));
+                                    stage2_vram_slots.push((slot_id, weight));
                                     continue;
                                 }
                                 self.ram_pool.recycle_slab(packed);
                             } else {
-                                // Non-thrashing stream directly from `ram_pool` -> `d_stream_ring`!
                                 let ram_slice = self.ram_pool.get(key).unwrap();
-                                let stream_idx = {
-                                    let mut st = scratch.staging.lock().unwrap();
-                                    if pinned_idx >= st.h_experts.len() {
-                                        gpu.sync_compute()?;
-                                        pinned_idx = 0;
+                                if stream_idx_next >= max_stream_slots {
+                                    if !vram_hits.is_empty() {
+                                        launch_moe_batch_group(
+                                            gpu, scratch, &self.layer_vram_buffers[layer],
+                                            &vram_hits, &[], h, inter, activation, &mut d_accum_has_data, false,
+                                        )?;
+                                        vram_hits.clear();
                                     }
-                                    let sidx = pinned_idx;
-                                    let ring_off = sidx * scratch.stream_slot_stride;
-                                    let dst_view = scratch.d_stream_ring.sub_view(ring_off, payload_len);
-                                    let pbuf = &mut st.h_experts[sidx];
+                                    if dma_queued {
+                                        gpu.sync_dma_into_compute()?;
+                                        dma_queued = false;
+                                    }
+                                    launch_moe_batch_group(
+                                        gpu, scratch, &self.layer_vram_buffers[layer],
+                                        &stage2_vram_slots, &stage2_stream_slots, h, inter, activation, &mut d_accum_has_data, false,
+                                    )?;
+                                    stage2_vram_slots.clear();
+                                    stage2_stream_slots.clear();
+                                    gpu.sync_compute()?;
+                                    stream_idx_next = 0;
+                                    dma_synced_from_compute = true;
+                                }
+                                let sidx = stream_idx_next;
+                                stream_idx_next += 1;
+                                let ring_off = sidx * scratch.stream_slot_stride;
+                                let dst_view = scratch.d_stream_ring.sub_view(ring_off, payload_len);
+                                {
+                                    let mut st = scratch.staging.lock().unwrap();
+                                    if h_exp_idx_next >= st.h_experts.len() {
+                                        gpu.sync_compute()?;
+                                        h_exp_idx_next = 0;
+                                    }
+                                    let pbuf = &mut st.h_experts[h_exp_idx_next];
+                                    h_exp_idx_next += 1;
                                     pbuf.as_mut_slice()[..payload_len].copy_from_slice(ram_slice);
                                     gpu.upload_bytes_compute_async(&dst_view, pbuf, payload_len)?;
-                                    pinned_idx += 1;
-                                    sidx
-                                };
-                                let ring_off = stream_idx * scratch.stream_slot_stride;
-                                ready_stream_slots.push((
+                                }
+                                stage2_stream_slots.push((
                                     GpuExpertSlot {
                                         dg: scratch.d_stream_ring.sub_view(ring_off + layout.g_off, layout.g_bytes),
                                         g_dtype: layout.g_gpu_dtype,
@@ -1391,36 +1912,96 @@ impl GravelEngine {
                         }
                     }
 
-                    // (c) Tier-2 Direct-NVMe Cold Miss
+                    // (c) Tier-2 Direct-NVMe Cold Miss: claim an exact-size pinned slot directly!
                     self.layer_vram_caches[layer].as_mut().unwrap().stats.nvme_fetches += 1;
-                    let buf = if fully_native {
+                    let capture_victim = self.ram_pool.cap_bytes() >= layout.slot_bytes;
+                    let pinned_target = if fully_native {
+                        let victim_pool = if capture_victim {
+                            Some(&mut self.ram_pool)
+                        } else {
+                            None
+                        };
+                        if let Some((sidx, ptr, victim)) = self
+                            .pinned_ram_pool
+                            .as_mut()
+                            .and_then(|p| p.claim_slot(layout.slot_bytes, victim_pool))
+                        {
+                            if let Some((vkey, vdata)) = victim {
+                                let _ = self.ram_pool.insert(vkey, vdata);
+                            }
+                            Some((sidx, ptr as usize))
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    let fallback_buf = if fully_native && pinned_target.is_none() {
                         self.ram_pool.alloc_slab(layout.slot_bytes)
                     } else {
                         Vec::new()
                     };
-                    nvme_misses.push((exp_id, weight, promote_to_vram, buf));
+                    nvme_misses.push((exp_id, weight, promote_to_vram, pinned_target, fallback_buf));
                 }
             }
             self.profile.moe_evict_dma_ms += t_partition_dma.elapsed().as_secs_f64() * 1000.0;
 
-            // 2. Parallel 8-handle QD=8 Direct-NVMe fetch for cold misses only!
+            // =========================================================================
+            // TRUE 3-WAY HARDWARE OVERLAP:
+            //   Launch ALL VRAM-hit experts on `compute_stream` RIGHT NOW so Blackwell SMs
+            //   compute VRAM hits IN PARALLEL with `dma_stream` PCIe H2D transfers AND
+            //   CPU Rayon Direct-NVMe reads!
+            // =========================================================================
+            if !vram_hits.is_empty() {
+                let t_gpu_stage1 = Instant::now();
+                let gpu = self.gpu.as_ref().unwrap();
+                let scratch = self.gpu_scratch.as_ref().unwrap();
+                launch_moe_batch_group(
+                    gpu,
+                    scratch,
+                    &self.layer_vram_buffers[layer],
+                    &vram_hits,
+                    &[],
+                    h,
+                    inter,
+                    activation,
+                    &mut d_accum_has_data,
+                    false,
+                )?;
+                vram_hits.clear();
+                self.profile.moe_gpu_ms += t_gpu_stage1.elapsed().as_secs_f64() * 1000.0;
+            }
+
+            // 2. Parallel 8-handle QD=8 Direct-NVMe fetch directly into pinned slots!
             let t_nvme = Instant::now();
             const GNV4_MAGIC: &[u8; 4] = b"GNV4";
 
-            let fetched: Vec<Result<(usize, f32, bool, Vec<u8>, f32, f32, f32)>> =
+            let fetched: Vec<Result<(usize, f32, bool, Option<(usize, usize)>, Vec<u8>, f32, f32, f32)>> =
                 if !nvme_misses.is_empty() {
                     let readers = &self.readers;
                     nvme_misses
                         .into_par_iter()
-                        .map(|(exp_id, weight, promote_to_vram, mut slot_buf)| {
+                        .map(|(exp_id, weight, promote_to_vram, pinned_target, mut slot_buf)| {
                             if fully_native {
-                                if slot_buf.len() != layout.slot_bytes {
-                                    slot_buf.resize(layout.slot_bytes, 0);
-                                }
                                 let g_off = g_info.file_offset + (exp_id * g_disk_stride) as u64;
                                 let u_off = u_info.file_offset + (exp_id * u_disk_stride) as u64;
                                 let d_off = d_info.file_offset + (exp_id * d_disk_stride) as u64;
-                                let (g_part, rest) = slot_buf.split_at_mut(layout.u_off);
+
+                                let target_slice: &mut [u8] = if let Some((_, ptr_addr)) = pinned_target {
+                                    unsafe {
+                                        std::slice::from_raw_parts_mut(
+                                            ptr_addr as *mut u8,
+                                            layout.slot_bytes,
+                                        )
+                                    }
+                                } else {
+                                    if slot_buf.len() != layout.slot_bytes {
+                                        slot_buf.resize(layout.slot_bytes, 0);
+                                    }
+                                    &mut slot_buf[..]
+                                };
+
+                                let (g_part, rest) = target_slice.split_at_mut(layout.u_off);
                                 let (u_part, d_part) = rest.split_at_mut(layout.d_off - layout.u_off);
                                 let g_dst = &mut g_part[layout.g_off..layout.g_off + layout.g_bytes];
                                 let u_dst = &mut u_part[0..layout.u_bytes];
@@ -1437,10 +2018,19 @@ impl GravelEngine {
                                 rg?;
                                 ru?;
                                 rd?;
-                                return Ok((exp_id, weight, promote_to_vram, slot_buf, 1.0, 1.0, 1.0));
+                                return Ok((
+                                    exp_id,
+                                    weight,
+                                    promote_to_vram,
+                                    pinned_target,
+                                    slot_buf,
+                                    1.0,
+                                    1.0,
+                                    1.0,
+                                ));
                             }
 
-                            // Mixed / fallback path (non-native GGUF quant requiring NVFP4 transcode on 1+ matrices)
+                            // Mixed / fallback path (non-native GGUF quant requiring NVFP4 transcode)
                             let mut raw_g = vec![0u8; g_disk_stride];
                             let mut raw_u = vec![0u8; u_disk_stride];
                             let mut raw_d = vec![0u8; d_disk_stride];
@@ -1479,7 +2069,7 @@ impl GravelEngine {
                             packed[16 + layout.g_off..16 + layout.g_off + g_out.len()].copy_from_slice(&g_out);
                             packed[16 + layout.u_off..16 + layout.u_off + u_out.len()].copy_from_slice(&u_out);
                             packed[16 + layout.d_off..16 + layout.d_off + d_out.len()].copy_from_slice(&d_out);
-                            Ok((exp_id, weight, true, packed, s_gate, s_up, s_down))
+                            Ok((exp_id, weight, true, None, packed, s_gate, s_up, s_down))
                         })
                         .collect()
                 } else {
@@ -1488,36 +2078,179 @@ impl GravelEngine {
 
             self.profile.moe_nvme_ms += t_nvme.elapsed().as_secs_f64() * 1000.0;
 
-            // 3. Zero-D2H Async Pinned H2D DMA:
-            //    - `promote_to_vram == true`: upload into `vram_expert_arena` & recycle host slab!
-            //    - `promote_to_vram == false`: stream via `d_stream_ring` & save in Disjoint `ram_pool`!
+            // 3. Zero-Copy Async Pinned H2D DMA for freshly NVMe-fetched experts!
             let t_dma = Instant::now();
             for item in fetched {
-                let (exp_id, weight, promote_to_vram, packed, s_gate, s_up, s_down) = item?;
+                let (exp_id, weight, promote_to_vram, pinned_target, packed, s_gate, s_up, s_down) =
+                    item?;
                 let key = ExpertKey::new(layer, exp_id);
-                let payload: &[u8] = if fully_native { &packed[..] } else { &packed[16..] };
                 let gpu = self.gpu.as_ref().unwrap();
                 let scratch = self.gpu_scratch.as_ref().unwrap();
+                let max_stream_slots = scratch.d_stream_ring.len / scratch.stream_slot_stride.max(1);
 
-                if !promote_to_vram && fully_native {
-                    // Non-thrashing stream into `d_stream_ring` + insert into Disjoint Tier-1 RAM!
-                    let stream_idx = {
-                        let mut st = scratch.staging.lock().unwrap();
-                        if pinned_idx >= st.h_experts.len() {
+                // Fast Zero-Copy Pinned Slot path (0 CPU memcpy, 0 heap alloc!)
+                if let Some((pslot_idx, ptr_addr)) = pinned_target {
+                    let src_ptr = ptr_addr as *const u8;
+                    let payload_len = layout.slot_bytes;
+                    if !promote_to_vram {
+                        if stream_idx_next >= max_stream_slots {
+                            if dma_queued {
+                                gpu.sync_dma_into_compute()?;
+                            }
+                            launch_moe_batch_group(
+                                gpu, scratch, &self.layer_vram_buffers[layer],
+                                &stage2_vram_slots, &stage2_stream_slots, h, inter, activation, &mut d_accum_has_data, false,
+                            )?;
+                            stage2_vram_slots.clear();
+                            stage2_stream_slots.clear();
                             gpu.sync_compute()?;
-                            pinned_idx = 0;
+                            stream_idx_next = 0;
+                            dma_synced_from_compute = true;
                         }
-                        let sidx = pinned_idx;
+                        if !dma_synced_from_compute {
+                            gpu.sync_compute_into_dma()?;
+                            dma_synced_from_compute = true;
+                        }
+                        let sidx = stream_idx_next;
+                        stream_idx_next += 1;
                         let ring_off = sidx * scratch.stream_slot_stride;
+                        let dst_view = scratch.d_stream_ring.sub_view(ring_off, payload_len);
+                        unsafe {
+                            gpu.upload_pinned_ptr_async(&dst_view, src_ptr, payload_len, true)?;
+                        }
+                        dma_queued = true;
+                        if let Some(pool) = &mut self.pinned_ram_pool {
+                            pool.commit_slot(key, payload_len, pslot_idx);
+                        }
+                        stage2_stream_slots.push((
+                            GpuExpertSlot {
+                                dg: scratch.d_stream_ring.sub_view(ring_off + layout.g_off, layout.g_bytes),
+                                g_dtype: layout.g_gpu_dtype,
+                                s_gate,
+                                du: scratch.d_stream_ring.sub_view(ring_off + layout.u_off, layout.u_bytes),
+                                u_dtype: layout.u_gpu_dtype,
+                                s_up,
+                                dd: scratch.d_stream_ring.sub_view(ring_off + layout.d_off, layout.d_bytes),
+                                d_dtype: layout.d_gpu_dtype,
+                                s_down,
+                            },
+                            weight,
+                        ));
+                        continue;
+                    }
+
+                    // Promote / initial-fill directly from pinned slot -> `vram_expert_arena` on `dma_stream`!
+                    if let Some(arena) = &self.vram_expert_arena {
+                        let slot_id = {
+                            let cache = self.layer_vram_caches[layer].as_mut().unwrap();
+                            match cache.access(key) {
+                                SlotDecision::Hit { slot_id } | SlotDecision::Miss { slot_id, .. } => {
+                                    slot_id
+                                }
+                            }
+                        };
+                        if stage2_vram_slots.iter().any(|&(sid, _)| sid == slot_id) {
+                            if dma_queued {
+                                gpu.sync_dma_into_compute()?;
+                                dma_queued = false;
+                            }
+                            launch_moe_batch_group(
+                                gpu, scratch, &self.layer_vram_buffers[layer],
+                                &stage2_vram_slots, &stage2_stream_slots, h, inter, activation, &mut d_accum_has_data, false,
+                            )?;
+                            stage2_vram_slots.clear();
+                            stage2_stream_slots.clear();
+                            gpu.sync_compute()?;
+                            stream_idx_next = 0;
+                            dma_synced_from_compute = true;
+                        }
+                        let slot_base = layout.arena_base + slot_id * layout.slot_bytes;
+                        if slot_base + layout.slot_bytes <= arena.len {
+                            if !dma_synced_from_compute {
+                                gpu.sync_compute_into_dma()?;
+                                dma_synced_from_compute = true;
+                            }
+                            let slot_view = arena.sub_view(slot_base, layout.slot_bytes);
+                            unsafe {
+                                gpu.upload_pinned_ptr_async(&slot_view, src_ptr, payload_len, true)?;
+                            }
+                            dma_queued = true;
+                            if let Some(pool) = &mut self.pinned_ram_pool {
+                                pool.defer_free(payload_len, pslot_idx);
+                            }
+                            self.layer_vram_buffers[layer].insert(
+                                slot_id,
+                                GpuExpertSlot {
+                                    dg: arena.sub_view(slot_base + layout.g_off, layout.g_bytes),
+                                    g_dtype: layout.g_gpu_dtype,
+                                    s_gate,
+                                    du: arena.sub_view(slot_base + layout.u_off, layout.u_bytes),
+                                    u_dtype: layout.u_gpu_dtype,
+                                    s_up,
+                                    dd: arena.sub_view(slot_base + layout.d_off, layout.d_bytes),
+                                    d_dtype: layout.d_gpu_dtype,
+                                    s_down,
+                                },
+                            );
+                            stage2_vram_slots.push((slot_id, weight));
+                            continue;
+                        }
+                    }
+                    // Fallback if no arena: defer free pinned slot after copying
+                    let payload = unsafe { std::slice::from_raw_parts(src_ptr, payload_len) };
+                    let slot_id = match self.layer_vram_caches[layer].as_mut().unwrap().access(key) {
+                        SlotDecision::Hit { slot_id } | SlotDecision::Miss { slot_id, .. } => slot_id,
+                    };
+                    let g_slice = &payload[layout.g_off..layout.g_off + layout.g_bytes];
+                    let u_slice = &payload[layout.u_off..layout.u_off + layout.u_bytes];
+                    let d_slice = &payload[layout.d_off..layout.d_off + layout.d_bytes];
+                    let dg = gpu.alloc_device(g_slice.len())?;
+                    let du = gpu.alloc_device(u_slice.len())?;
+                    let dd = gpu.alloc_device(d_slice.len())?;
+                    gpu.upload(&dg, g_slice)?;
+                    gpu.upload(&du, u_slice)?;
+                    gpu.upload(&dd, d_slice)?;
+                    if let Some(pool) = &mut self.pinned_ram_pool {
+                        pool.defer_free(payload_len, pslot_idx);
+                    }
+                    self.layer_vram_buffers[layer].insert(
+                        slot_id,
+                        GpuExpertSlot {
+                            dg,
+                            g_dtype: layout.g_gpu_dtype,
+                            s_gate,
+                            du,
+                            u_dtype: layout.u_gpu_dtype,
+                            s_up,
+                            dd,
+                            d_dtype: layout.d_gpu_dtype,
+                            s_down,
+                        },
+                    );
+                    stage2_vram_slots.push((slot_id, weight));
+                    continue;
+                }
+
+                // Fallback pageable path (tiny caps / non-native transcoded models)
+                let payload: &[u8] = if fully_native { &packed[..] } else { &packed[16..] };
+                if !promote_to_vram && fully_native {
+                    let sidx = {
+                        let mut st = scratch.staging.lock().unwrap();
+                        if h_exp_idx_next >= st.h_experts.len() {
+                            gpu.sync_compute()?;
+                            h_exp_idx_next = 0;
+                        }
+                        let idx = h_exp_idx_next;
+                        h_exp_idx_next += 1;
+                        let ring_off = idx * scratch.stream_slot_stride;
                         let dst_view = scratch.d_stream_ring.sub_view(ring_off, payload.len());
-                        let pbuf = &mut st.h_experts[sidx];
+                        let pbuf = &mut st.h_experts[idx];
                         pbuf.as_mut_slice()[..payload.len()].copy_from_slice(payload);
                         gpu.upload_bytes_compute_async(&dst_view, pbuf, payload.len())?;
-                        pinned_idx += 1;
-                        sidx
+                        idx
                     };
-                    let ring_off = stream_idx * scratch.stream_slot_stride;
-                    ready_stream_slots.push((
+                    let ring_off = sidx * scratch.stream_slot_stride;
+                    stage2_stream_slots.push((
                         GpuExpertSlot {
                             dg: scratch.d_stream_ring.sub_view(ring_off + layout.g_off, layout.g_bytes),
                             g_dtype: layout.g_gpu_dtype,
@@ -1531,53 +2264,46 @@ impl GravelEngine {
                         },
                         weight,
                     ));
-                    // 100% disjoint from VRAM: store this tail expert in our 2 GiB RAM pool!
-                    if !self.ram_pool.insert(key, packed) {
-                        // Cap smaller than single slab (tiny test): ignore
-                    }
+                    let _ = self.ram_pool.insert(key, packed);
                     continue;
                 }
 
-                // Promote / initial-fill into `vram_expert_arena`!
                 let slot_id = {
                     let cache = self.layer_vram_caches[layer].as_mut().unwrap();
                     match cache.access(key) {
                         SlotDecision::Hit { slot_id } | SlotDecision::Miss { slot_id, .. } => slot_id,
                     }
                 };
-
-                // Edge-case guard when `layer_vram_slots < top_k`: flush queued slots before overwriting
-                if ready_slots.iter().any(|&(sid, _)| sid == slot_id) {
-                    queue_gpu_experts_into_accum(
-                        gpu,
-                        scratch,
-                        &self.layer_vram_buffers[layer],
-                        &ready_slots,
-                        &ready_stream_slots,
-                        h,
-                        inter,
-                        activation,
+                if stage2_vram_slots.iter().any(|&(sid, _)| sid == slot_id) {
+                    if dma_queued {
+                        gpu.sync_dma_into_compute()?;
+                        dma_queued = false;
+                    }
+                    launch_moe_batch_group(
+                        gpu, scratch, &self.layer_vram_buffers[layer],
+                        &stage2_vram_slots, &stage2_stream_slots, h, inter, activation, &mut d_accum_has_data, false,
                     )?;
+                    stage2_vram_slots.clear();
+                    stage2_stream_slots.clear();
                     gpu.sync_compute()?;
-                    ready_slots.clear();
-                    ready_stream_slots.clear();
-                    pinned_idx = 0;
+                    h_exp_idx_next = 0;
+                    stream_idx_next = 0;
+                    dma_synced_from_compute = true;
                 }
-
                 if let Some(arena) = &self.vram_expert_arena {
                     let slot_base = layout.arena_base + slot_id * layout.slot_bytes;
                     if slot_base + layout.slot_bytes <= arena.len {
                         let slot_view = arena.sub_view(slot_base, layout.slot_bytes);
                         {
                             let mut st = scratch.staging.lock().unwrap();
-                            if pinned_idx >= st.h_experts.len() {
+                            if h_exp_idx_next >= st.h_experts.len() {
                                 gpu.sync_compute()?;
-                                pinned_idx = 0;
+                                h_exp_idx_next = 0;
                             }
-                            let pbuf = &mut st.h_experts[pinned_idx];
+                            let pbuf = &mut st.h_experts[h_exp_idx_next];
+                            h_exp_idx_next += 1;
                             pbuf.as_mut_slice()[..payload.len()].copy_from_slice(payload);
                             gpu.upload_bytes_compute_async(&slot_view, pbuf, payload.len())?;
-                            pinned_idx += 1;
                         }
                         self.layer_vram_buffers[layer].insert(
                             slot_id,
@@ -1594,79 +2320,64 @@ impl GravelEngine {
                             },
                         );
                         self.ram_pool.recycle_slab(packed);
-                        ready_slots.push((slot_id, weight));
+                        stage2_vram_slots.push((slot_id, weight));
                         continue;
                     }
                 }
-
-                // Fallback if arena wasn't allocated
                 let g_slice = &payload[layout.g_off..layout.g_off + layout.g_bytes];
                 let u_slice = &payload[layout.u_off..layout.u_off + layout.u_bytes];
                 let d_slice = &payload[layout.d_off..layout.d_off + layout.d_bytes];
-                let mut reused = false;
-                if let Some(existing) = self.layer_vram_buffers[layer].get_mut(&slot_id) {
-                    if existing.dg.len >= g_slice.len()
-                        && existing.du.len >= u_slice.len()
-                        && existing.dd.len >= d_slice.len()
-                    {
-                        gpu.upload(&existing.dg, g_slice)?;
-                        gpu.upload(&existing.du, u_slice)?;
-                        gpu.upload(&existing.dd, d_slice)?;
-                        existing.g_dtype = layout.g_gpu_dtype;
-                        existing.u_dtype = layout.u_gpu_dtype;
-                        existing.d_dtype = layout.d_gpu_dtype;
-                        existing.s_gate = s_gate;
-                        existing.s_up = s_up;
-                        existing.s_down = s_down;
-                        reused = true;
-                    }
-                }
-                if !reused {
-                    let dg = gpu.alloc_device(g_slice.len())?;
-                    let du = gpu.alloc_device(u_slice.len())?;
-                    let dd = gpu.alloc_device(d_slice.len())?;
-                    gpu.upload(&dg, g_slice)?;
-                    gpu.upload(&du, u_slice)?;
-                    gpu.upload(&dd, d_slice)?;
-                    self.layer_vram_buffers[layer].insert(
-                        slot_id,
-                        GpuExpertSlot {
-                            dg,
-                            g_dtype: layout.g_gpu_dtype,
-                            s_gate,
-                            du,
-                            u_dtype: layout.u_gpu_dtype,
-                            s_up,
-                            dd,
-                            d_dtype: layout.d_gpu_dtype,
-                            s_down,
-                        },
-                    );
-                }
+                let dg = gpu.alloc_device(g_slice.len())?;
+                let du = gpu.alloc_device(u_slice.len())?;
+                let dd = gpu.alloc_device(d_slice.len())?;
+                gpu.upload(&dg, g_slice)?;
+                gpu.upload(&du, u_slice)?;
+                gpu.upload(&dd, d_slice)?;
+                self.layer_vram_buffers[layer].insert(
+                    slot_id,
+                    GpuExpertSlot {
+                        dg,
+                        g_dtype: layout.g_gpu_dtype,
+                        s_gate,
+                        du,
+                        u_dtype: layout.u_gpu_dtype,
+                        s_up,
+                        dd,
+                        d_dtype: layout.d_gpu_dtype,
+                        s_down,
+                    },
+                );
                 self.ram_pool.recycle_slab(packed);
-                ready_slots.push((slot_id, weight));
+                stage2_vram_slots.push((slot_id, weight));
             }
-
             self.profile.moe_evict_dma_ms += t_dma.elapsed().as_secs_f64() * 1000.0;
 
-            // 4. Queue ALL ready experts (VRAM arena hits + non-thrashing streamed experts!)
-            //    into `d_accum`, add to `d_hidden`, and return with ZERO `sync_compute()`!
+            // 4. GPU-side hardware event wait (`dma_stream` -> `compute_stream`, ZERO CPU sync!)
+            //    then launch Stage-2 streamed/promoted experts in ONE 3-kernel batch -> `d_hidden`!
             let t_gpu_exp = Instant::now();
             let gpu = self.gpu.as_ref().unwrap();
             let scratch = self.gpu_scratch.as_ref().unwrap();
-            queue_gpu_experts_into_accum(
-                gpu,
-                scratch,
-                &self.layer_vram_buffers[layer],
-                &ready_slots,
-                &ready_stream_slots,
-                h,
-                inter,
-                activation,
-            )?;
-
-            if *d_hidden_live && !(has_shexp && !shexp_done_on_gpu) {
+            if dma_queued {
+                gpu.sync_dma_into_compute()?;
+            }
+            if !stage2_vram_slots.is_empty() || !stage2_stream_slots.is_empty() {
+                launch_moe_batch_group(
+                    gpu,
+                    scratch,
+                    &self.layer_vram_buffers[layer],
+                    &stage2_vram_slots,
+                    &stage2_stream_slots,
+                    h,
+                    inter,
+                    activation,
+                    &mut d_accum_has_data,
+                    can_write_hidden,
+                )?;
+            } else if can_write_hidden && d_accum_has_data {
                 gpu.launch_add_f32(&scratch.d_hidden, &scratch.d_accum, h as u32)?;
+            }
+
+            if can_write_hidden {
                 self.profile.moe_gpu_ms += t_gpu_exp.elapsed().as_secs_f64() * 1000.0;
                 return Ok(());
             }
@@ -1676,6 +2387,9 @@ impl GravelEngine {
                 gpu.download_f32_compute_async(&scratch.d_accum, &mut st.h_out, h)?;
                 gpu.sync_compute()?;
                 self.cpu_scratch.ffn_accum[..h].copy_from_slice(&st.h_out.as_f32_slice()[..h]);
+            }
+            if let Some(pool) = &mut self.pinned_ram_pool {
+                pool.on_compute_synced();
             }
             self.profile.moe_gpu_ms += t_gpu_exp.elapsed().as_secs_f64() * 1000.0;
 
@@ -1796,17 +2510,22 @@ impl GravelEngine {
 
     /// Run one full autoregressive token forward pass and return next-token logits `[vocab_size]`.
     pub fn forward_token(&mut self, token_id: u32) -> Result<Vec<f32>> {
-        self.forward_token_cancellable(token_id, None)?
-            .ok_or_else(|| GravelError::Config("forward_token unexpectedly cancelled".into()))
+        if self.forward_token_into_scratch(token_id, None, true)? {
+            Ok(self.cpu_scratch.logits[..self.config.vocab_size].to_vec())
+        } else {
+            Err(GravelError::Config("forward_token unexpectedly cancelled".into()))
+        }
     }
 
-    /// Cooperative cancellable forward pass. Checks `cancel` inside the layer loop and rolls back
-    /// any partial KV pushes cleanly if aborted mid-forward.
-    fn forward_token_cancellable(
+    /// Cooperative cancellable forward pass writing next-token logits into `self.cpu_scratch.logits`
+    /// with ZERO per-token `Vec<f32>` allocation! When `compute_logits == false` (non-final prefill
+    /// tokens), skips the 252 MiB LM Head + 600 KiB D2H completely!
+    fn forward_token_into_scratch(
         &mut self,
         token_id: u32,
         cancel: Option<&AtomicBool>,
-    ) -> Result<Option<Vec<f32>>> {
+        compute_logits: bool,
+    ) -> Result<bool> {
         let h = self.config.hidden_size;
         let q_dim = self.config.num_heads * self.config.head_dim;
         let kv_dim = self.config.num_kv_heads * self.config.head_dim;
@@ -1863,7 +2582,7 @@ impl GravelEngine {
                 } else {
                     self.reset_kv();
                 }
-                return Ok(None);
+                return Ok(false);
             }
 
             let l = self.execution_schedule[step_idx];
@@ -1942,6 +2661,7 @@ impl GravelEngine {
                     .map(|k| self.resident_gpu_f32.contains_key(k))
                     .unwrap_or(true);
 
+            let mut attn_res_pending = false;
             if gpu_attn_ready {
                 let t_attn_q = Instant::now();
                 let gpu = self.gpu.as_ref().unwrap();
@@ -1971,53 +2691,62 @@ impl GravelEngine {
                     .and_then(|k| self.resident_gpu_f32.get(k));
                 let use_rope = self.config.layer_use_rope.get(l).copied().unwrap_or(true);
 
-                gpu.launch_rmsnorm(
+                gpu.launch_add_rmsnorm(
                     &scratch.d_hidden,
+                    None,
                     d_anorm,
                     &scratch.d_x,
                     h as u32,
                     self.config.rms_norm_eps,
                     self.config.norm_weight_offset,
                 )?;
-                launch_resident_gemv(gpu, q_res, &scratch.d_x, &scratch.d_q)?;
-                launch_resident_gemv(gpu, k_res, &scratch.d_x, &scratch.d_k)?;
-                launch_resident_gemv(gpu, v_res, &scratch.d_x, &scratch.d_v)?;
-                gpu.launch_qk_norm_rope(
+                if q_res.dtype == k_res.dtype
+                    && k_res.dtype == v_res.dtype
+                    && q_res.tensor_scale == 1.0
+                    && k_res.tensor_scale == 1.0
+                    && v_res.tensor_scale == 1.0
+                    && BlackwellRuntime::supports_batched_moe_dtype(q_res.dtype, h)
+                {
+                    gpu.launch_qkv_batched(
+                        q_res.dtype,
+                        &q_res.buf,
+                        &k_res.buf,
+                        &v_res.buf,
+                        &scratch.d_x,
+                        &scratch.d_q,
+                        &scratch.d_k,
+                        &scratch.d_v,
+                        q_dim as u32,
+                        kv_dim as u32,
+                        h as u32,
+                    )?;
+                } else {
+                    launch_resident_gemv(gpu, q_res, &scratch.d_x, &scratch.d_q)?;
+                    launch_resident_gemv(gpu, k_res, &scratch.d_x, &scratch.d_k)?;
+                    launch_resident_gemv(gpu, v_res, &scratch.d_x, &scratch.d_v)?;
+                }
+
+                let gkv = self.gpu_kv_caches[l].as_mut().unwrap();
+                let slot = gkv.seq_len % gkv.max_slots;
+                gpu.launch_qk_rope_kv_push_f16(
                     &scratch.d_q,
-                    d_qnorm,
-                    self.config.num_heads as u32,
-                    head_dim as u32,
-                    self.config.rotary_dim as u32,
-                    start_pos as u32,
-                    self.config.rms_norm_eps,
-                    self.config.norm_weight_offset,
-                    self.config.rope_theta,
-                    use_rope,
-                    is_neox,
-                )?;
-                gpu.launch_qk_norm_rope(
                     &scratch.d_k,
+                    &scratch.d_v,
+                    d_qnorm,
                     d_knorm,
+                    &gkv.d_k,
+                    &gkv.d_v,
+                    self.config.num_heads as u32,
                     self.config.num_kv_heads as u32,
                     head_dim as u32,
                     self.config.rotary_dim as u32,
                     start_pos as u32,
+                    slot as u32,
                     self.config.rms_norm_eps,
                     self.config.norm_weight_offset,
                     self.config.rope_theta,
                     use_rope,
                     is_neox,
-                )?;
-
-                let gkv = self.gpu_kv_caches[l].as_mut().unwrap();
-                let slot = gkv.seq_len % gkv.max_slots;
-                gpu.launch_kv_push_f16(
-                    &scratch.d_k,
-                    &scratch.d_v,
-                    &gkv.d_k,
-                    &gkv.d_v,
-                    kv_dim as u32,
-                    slot as u32,
                 )?;
                 gkv.seq_len += 1;
                 self.kv_state.layers[l].bump_seq_len_gpu();
@@ -2041,7 +2770,12 @@ impl GravelEngine {
                     gkv.seq_len as u32,
                 )?;
                 launch_resident_gemv(gpu, o_res, &scratch.d_ctx, &scratch.d_out)?;
-                gpu.launch_add_f32(&scratch.d_hidden, &scratch.d_out, h as u32)?;
+                // Fuse `d_hidden += d_out` into the immediately following 4-warp `gravel_add_rmsnorm`!
+                if self.resident_gpu_f32.contains_key(&self.layer_meta[l].ffn_norm) {
+                    attn_res_pending = true;
+                } else {
+                    gpu.launch_add_f32(&scratch.d_hidden, &scratch.d_out, h as u32)?;
+                }
                 self.profile.qkv_ms += t_attn_q.elapsed().as_secs_f64() * 1000.0;
             } else {
                 // Fallback path (DeltaNet / CPU-only / uncached KV)
@@ -2296,8 +3030,13 @@ impl GravelEngine {
                 let gpu = self.gpu.as_ref().unwrap();
                 let scratch = self.gpu_scratch.as_ref().unwrap();
                 let d_fnorm = &self.resident_gpu_f32[&self.layer_meta[l].ffn_norm];
-                gpu.launch_rmsnorm(
+                gpu.launch_add_rmsnorm(
                     &scratch.d_hidden,
+                    if attn_res_pending {
+                        Some(&scratch.d_out)
+                    } else {
+                        None
+                    },
                     d_fnorm,
                     &scratch.d_x2,
                     h as u32,
@@ -2496,12 +3235,22 @@ impl GravelEngine {
             } else {
                 self.reset_kv();
             }
-            return Ok(None);
+            return Ok(false);
         }
 
-        // Final output RMSNorm + LM Head in 1 single GPU sync!
+        // Non-final prefill tokens: skip the 252 MiB LM Head + 600 KiB D2H completely!
+        if !compute_logits {
+            self.profile.tokens += 1;
+            self.kv_state.pos += 1;
+            return Ok(true);
+        }
+
+        // Final output RMSNorm + LM Head in 1 single GPU sync into reusable `cpu_scratch.logits`!
         let t_lm = Instant::now();
-        let mut logits = vec![0.0f32; self.config.vocab_size];
+        let vocab = self.config.vocab_size;
+        if self.cpu_scratch.logits.len() < vocab {
+            self.cpu_scratch.logits.resize(vocab, 0.0);
+        }
         let gpu_lm_done = if d_hidden_live {
             if let (Some(gpu), Some(scratch), Some(d_out_norm), Some(lm_res)) = (
                 &self.gpu,
@@ -2509,13 +3258,14 @@ impl GravelEngine {
                 self.resident_gpu_f32.get("output_norm.weight"),
                 self.resident_gpu_tensors.get(self.lm_head_name),
             ) {
-                if lm_res.rows == self.config.vocab_size
+                if lm_res.rows == vocab
                     && lm_res.cols == h
                     && h <= scratch.x_cap
-                    && self.config.vocab_size <= scratch.y_cap
+                    && vocab <= scratch.y_cap
                 {
-                    gpu.launch_rmsnorm(
+                    gpu.launch_add_rmsnorm(
                         &scratch.d_hidden,
+                        None,
                         d_out_norm,
                         &scratch.d_x,
                         h as u32,
@@ -2524,13 +3274,10 @@ impl GravelEngine {
                     )?;
                     launch_resident_gemv(gpu, lm_res, &scratch.d_x, &scratch.d_out)?;
                     let mut st = scratch.staging.lock().unwrap();
-                    gpu.download_f32_compute_async(
-                        &scratch.d_out,
-                        &mut st.h_out,
-                        self.config.vocab_size,
-                    )?;
+                    gpu.download_f32_compute_async(&scratch.d_out, &mut st.h_out, vocab)?;
                     gpu.sync_compute()?;
-                    logits.copy_from_slice(&st.h_out.as_f32_slice()[..self.config.vocab_size]);
+                    self.cpu_scratch.logits[..vocab]
+                        .copy_from_slice(&st.h_out.as_f32_slice()[..vocab]);
                     true
                 } else {
                     false
@@ -2542,6 +3289,11 @@ impl GravelEngine {
             false
         };
 
+        if gpu_lm_done {
+            if let Some(pool) = &mut self.pinned_ram_pool {
+                pool.on_compute_synced();
+            }
+        }
         if !gpu_lm_done {
             if d_hidden_live {
                 if let (Some(gpu), Some(scratch)) = (&self.gpu, &self.gpu_scratch) {
@@ -2573,18 +3325,21 @@ impl GravelEngine {
                     &mut self.cpu_scratch.normed[..h],
                 );
             }
-            self.matvec_tensor_into(
+            let mut logits_buf = std::mem::take(&mut self.cpu_scratch.logits);
+            let res = self.matvec_tensor_into(
                 self.lm_head_name,
                 &self.cpu_scratch.normed[..h],
-                self.config.vocab_size,
+                vocab,
                 h,
-                &mut logits,
-            )?;
+                &mut logits_buf[..vocab],
+            );
+            self.cpu_scratch.logits = logits_buf;
+            res?;
         }
         self.profile.lm_head_ms += t_lm.elapsed().as_secs_f64() * 1000.0;
         self.profile.tokens += 1;
         self.kv_state.pos += 1;
-        Ok(Some(logits))
+        Ok(true)
     }
 
     /// Generate a streaming completion with full telemetry, delegating to `generate_cancellable`.
@@ -2643,8 +3398,9 @@ impl GravelEngine {
         }
 
         let t_prefill = Instant::now();
-        let mut logits = Vec::new();
-        for &tok in &prompt_ids[lcp..] {
+        let prefill_slice = &prompt_ids[lcp..];
+        let last_prefill_idx = prefill_slice.len().saturating_sub(1);
+        for (p_idx, &tok) in prefill_slice.iter().enumerate() {
             if is_cancelled(&cancel) {
                 let prefill_ms = t_prefill.elapsed().as_secs_f64() * 1000.0;
                 return Ok((
@@ -2661,27 +3417,24 @@ impl GravelEngine {
                     },
                 ));
             }
-            match self.forward_token_cancellable(tok, cancel.as_deref())? {
-                Some(l) => {
-                    self.cached_tokens.push(tok);
-                    logits = l;
-                }
-                None => {
-                    let prefill_ms = t_prefill.elapsed().as_secs_f64() * 1000.0;
-                    return Ok((
-                        String::new(),
-                        GenerationMetrics {
-                            prompt_tokens: prompt_ids.len(),
-                            completion_tokens: 0,
-                            prefill_ms,
-                            decode_ms: 0.0,
-                            decode_tok_s: 0.0,
-                            cache_stats: self.cache_stats(),
-                            gpu_active: self.is_gpu_active(),
-                            direct_io_active: self.is_direct_io_active(),
-                        },
-                    ));
-                }
+            let need_logits = p_idx == last_prefill_idx;
+            if self.forward_token_into_scratch(tok, cancel.as_deref(), need_logits)? {
+                self.cached_tokens.push(tok);
+            } else {
+                let prefill_ms = t_prefill.elapsed().as_secs_f64() * 1000.0;
+                return Ok((
+                    String::new(),
+                    GenerationMetrics {
+                        prompt_tokens: prompt_ids.len(),
+                        completion_tokens: 0,
+                        prefill_ms,
+                        decode_ms: 0.0,
+                        decode_tok_s: 0.0,
+                        cache_stats: self.cache_stats(),
+                        gpu_active: self.is_gpu_active(),
+                        direct_io_active: self.is_direct_io_active(),
+                    },
+                ));
             }
         }
         let prefill_ms = t_prefill.elapsed().as_secs_f64() * 1000.0;
@@ -2691,6 +3444,7 @@ impl GravelEngine {
         let mut generated_ids: Vec<u32> = Vec::with_capacity(params.max_tokens);
         let mut output_text = String::new();
         let mut completion_tokens = 0usize;
+        let vocab = self.config.vocab_size;
 
         // 2. Thinking budget tracker (detects unclosed <think> / <|thought|> in prompt OR output)
         let effective_budget = params.effective_thinking_budget();
@@ -2703,7 +3457,9 @@ impl GravelEngine {
             if is_cancelled(&cancel) {
                 break;
             }
-            let next_id = sampler.sample(&logits, &history, params);
+            let t_samp = Instant::now();
+            let next_id = sampler.sample(&self.cpu_scratch.logits[..vocab], &history, params);
+            self.profile.sampler_ms += t_samp.elapsed().as_secs_f64() * 1000.0;
             if self.tokenizer.is_stop(next_id) {
                 break;
             }
@@ -2742,12 +3498,14 @@ impl GravelEngine {
                 break;
             }
 
-            match self.forward_token_cancellable(next_id, cancel.as_deref())? {
-                Some(l) => {
-                    self.cached_tokens.push(next_id);
-                    logits = l;
-                }
-                None => break,
+            if self.forward_token_into_scratch(
+                next_id,
+                cancel.as_deref(),
+                !need_close_injection,
+            )? {
+                self.cached_tokens.push(next_id);
+            } else {
+                break;
             }
 
             // Enforce thinking budget: cleanly inject `</think>\n` (or `<|/thought|>\n`)
@@ -2756,8 +3514,9 @@ impl GravelEngine {
                 if let Some(close_seq) = active_close_tag.take() {
                     thinking_tokens = 0;
                     let close_ids = self.tokenizer.encode(close_seq, false);
+                    let last_c_idx = close_ids.len().saturating_sub(1);
                     let mut aborted = false;
-                    for &cid in &close_ids {
+                    for (c_idx, &cid) in close_ids.iter().enumerate() {
                         if is_cancelled(&cancel) {
                             aborted = true;
                             break;
@@ -2771,15 +3530,15 @@ impl GravelEngine {
                             aborted = true;
                             break;
                         }
-                        match self.forward_token_cancellable(cid, cancel.as_deref())? {
-                            Some(l) => {
-                                self.cached_tokens.push(cid);
-                                logits = l;
-                            }
-                            None => {
-                                aborted = true;
-                                break;
-                            }
+                        if self.forward_token_into_scratch(
+                            cid,
+                            cancel.as_deref(),
+                            c_idx == last_c_idx,
+                        )? {
+                            self.cached_tokens.push(cid);
+                        } else {
+                            aborted = true;
+                            break;
                         }
                     }
                     think_scan_offset = output_text.len();
@@ -2966,27 +3725,133 @@ fn queue_one_gpu_expert(
     gpu.launch_axpy(&scratch.d_accum, &scratch.d_out, weight, h as u32)
 }
 
-/// Queue all ready native-quant experts (both VRAM-arena resident hits AND non-thrashing
-/// streamed experts in `d_stream_ring`) asynchronously on `compute_stream` with ZERO syncs!
+/// Execute a batch of `1..=8` experts (from VRAM arena and/or `d_stream_ring`) in **3 kernel
+/// launches total** (`gravel_moe_gate_up` -> `swiglu/geglu` -> `gravel_moe_down_accum`) whenever
+/// all experts share uniform native GGML dtypes (`7.98x` faster than serial 31-launch loops!).
+///
+/// Automatically falls back to `queue_one_gpu_expert` for NVFP4 or non-256-aligned dimensions.
 #[allow(clippy::too_many_arguments)]
-fn queue_gpu_experts_into_accum(
+fn launch_moe_batch_group(
     gpu: &BlackwellRuntime,
     scratch: &GpuScratch,
     slots: &HashMap<usize, GpuExpertSlot>,
-    ready_slots: &[(usize, f32)],
+    vram_slots: &[(usize, f32)],
     stream_slots: &[(GpuExpertSlot, f32)],
     h: usize,
     inter: usize,
     activation: FfnActivation,
+    d_accum_has_data: &mut bool,
+    write_to_hidden: bool,
 ) -> Result<()> {
-    for &(slot_id, weight) in ready_slots {
-        let Some(slot) = slots.get(&slot_id) else {
-            continue;
-        };
+    let mut group: Vec<(&GpuExpertSlot, f32)> =
+        Vec::with_capacity(vram_slots.len() + stream_slots.len());
+    for &(sid, w) in vram_slots {
+        if let Some(slot) = slots.get(&sid) {
+            group.push((slot, w));
+        }
+    }
+    for (slot, w) in stream_slots {
+        group.push((slot, *w));
+    }
+    if group.is_empty() {
+        if write_to_hidden && *d_accum_has_data {
+            gpu.launch_add_f32(&scratch.d_hidden, &scratch.d_accum, h as u32)?;
+        }
+        return Ok(());
+    }
+
+    let k = group.len();
+    let first = group[0].0;
+    let g_dtype = first.g_dtype;
+    let d_dtype = first.d_dtype;
+    let can_batch = k <= 8
+        && k * inter <= scratch.batch_act_cap
+        && BlackwellRuntime::supports_batched_moe_dtype(g_dtype, h)
+        && BlackwellRuntime::supports_batched_moe_dtype(d_dtype, inter)
+        && group.iter().all(|(s, _)| {
+            s.g_dtype == g_dtype
+                && s.u_dtype == g_dtype
+                && s.d_dtype == d_dtype
+                && s.s_gate == 1.0
+                && s.s_up == 1.0
+                && s.s_down == 1.0
+        });
+
+    if can_batch {
+        let mut g_ptrs = [0u64; 8];
+        let mut u_ptrs = [0u64; 8];
+        let mut d_ptrs = [0u64; 8];
+        let mut rws = [0.0f32; 8];
+        for (i, &(s, w)) in group.iter().enumerate() {
+            g_ptrs[i] = s.dg.ptr;
+            u_ptrs[i] = s.du.ptr;
+            d_ptrs[i] = s.dd.ptr;
+            rws[i] = w;
+        }
+        gpu.launch_moe_gate_up_batched(
+            g_dtype,
+            &g_ptrs[..k],
+            &u_ptrs[..k],
+            &scratch.d_x2,
+            &scratch.d_g,
+            &scratch.d_u,
+            inter as u32,
+            h as u32,
+            1.0,
+        )?;
+        match activation {
+            FfnActivation::SwiGlu => {
+                gpu.launch_swiglu(&scratch.d_g, &scratch.d_u, &scratch.d_act, (k * inter) as u32)?;
+            }
+            FfnActivation::GeGlu => {
+                gpu.launch_geglu(&scratch.d_g, &scratch.d_u, &scratch.d_act, (k * inter) as u32)?;
+            }
+        }
+        if write_to_hidden {
+            let acc_opt = if *d_accum_has_data {
+                Some(&scratch.d_accum)
+            } else {
+                None
+            };
+            gpu.launch_moe_down_accum_batched(
+                d_dtype,
+                &d_ptrs[..k],
+                &rws[..k],
+                &scratch.d_act,
+                acc_opt,
+                Some(&scratch.d_hidden),
+                h as u32,
+                inter as u32,
+            )?;
+        } else {
+            if !*d_accum_has_data {
+                launch_zero_gpu(gpu, scratch, &scratch.d_accum, h)?;
+                *d_accum_has_data = true;
+            }
+            gpu.launch_moe_down_accum_batched(
+                d_dtype,
+                &d_ptrs[..k],
+                &rws[..k],
+                &scratch.d_act,
+                Some(&scratch.d_accum),
+                None,
+                h as u32,
+                inter as u32,
+            )?;
+        }
+        return Ok(());
+    }
+
+    // Fallback path (NVFP4 / mixed dtypes / tiny test dimensions < 256)
+    if !*d_accum_has_data {
+        launch_zero_gpu(gpu, scratch, &scratch.d_accum, h)?;
+        *d_accum_has_data = true;
+    }
+    for (slot, weight) in group {
         queue_one_gpu_expert(gpu, scratch, slot, weight, h, inter, activation)?;
     }
-    for (slot, weight) in stream_slots {
-        queue_one_gpu_expert(gpu, scratch, slot, *weight, h, inter, activation)?;
+    if write_to_hidden {
+        gpu.launch_add_f32(&scratch.d_hidden, &scratch.d_accum, h as u32)?;
     }
     Ok(())
 }
